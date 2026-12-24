@@ -1,0 +1,150 @@
+/// Reads usage out of Claude Code transcript lines without allocating per line.
+namespace ccusage2.transcript
+
+const MARKER: [u8; 9] = b"\"usage\":{"
+
+pub fn has_usage(line: [u8]) -> bool {
+    std.bytes.find(line, 0, line.len(), MARKER) < line.len()
+}
+
+pub fn hash(d: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(0)
+    h.update(d)
+    h.finish()
+}
+
+/// Joins hashes in order; never 0, which marks an empty index slot.
+@overflow(wrap)
+pub fn join(a: u64, b: u64) -> u64 {
+    let x = (a ^ (b * 0x9E37_79B9_7F4A_7C15)) * 0xBF58_476D_1CE4_E5B9
+    let y = x ^ (x >> 31)
+    if y == 0 { 1 } else { y }
+}
+
+pub fn number(c: std.json.Cursor) -> u64 { c.as_u64() ?? 0 }
+
+priv fn tokens(usage: std.json.Cursor) -> ccusage2.index.Tokens fails { std.json.Bad } {
+    let t = ccusage2.index.Tokens {}
+    let written: Option<u64> = .None
+    let c = usage
+    while c.next_field()? is .Some(f) {
+        let k = f.key_raw
+        if k == b"input_tokens" { t.input = number(f.value) }
+        else if k == b"output_tokens" { t.output = number(f.value) }
+        else if k == b"cache_read_input_tokens" { t.read = number(f.value) }
+        else if k == b"cache_creation_input_tokens" { written = .Some(number(f.value)) }
+        else if k == b"cache_creation" && f.value.kind()? is .Object {
+            let s = f.value
+            while s.next_field()? is .Some(g) {
+                if g.key_raw == b"ephemeral_5m_input_tokens" { t.write_5m = number(g.value) }
+                else if g.key_raw == b"ephemeral_1h_input_tokens" { t.write_1h = number(g.value) }
+            }
+        }
+    }
+    if written is .Some(total) {
+        t.write_1h = std.num.min(t.write_1h, total)
+        t.write_5m = total - t.write_1h
+    }
+    t
+}
+
+/// The usage a line records; `.None` for a copy a forked session made of its parent's message.
+/// Fields are hashed as they pass, so nothing but the model name is copied.
+pub fn parse(line: [u8]) -> Option<ccusage2.ingest.Usage> fails { std.json.Bad } {
+    let at_ms: Option<i64> = .None
+    let session: u64 = 0
+    let request: Option<u64> = .None
+    let id: u64 = 0
+    let model = ""
+    let parent: Option<u64> = .None
+    let sidechain = false
+    let fast = false
+    let found: Option<ccusage2.index.Tokens> = .None
+    let c = std.json.Cursor.new(line)
+    while c.next_field()? is .Some(f) {
+        let k = f.key_raw
+        if k == b"timestamp" {
+            at_ms = millis(f.value.as_str_raw()?)
+        } else if k == b"sessionId" {
+            session = hash(f.value.as_str_raw()?)
+        } else if k == b"requestId" {
+            if f.value.kind()? is .Str { request = .Some(hash(f.value.as_str_raw()?)) }
+        } else if k == b"isSidechain" {
+            sidechain = f.value.as_bool() ?? false
+        } else if k == b"forkedFrom" {
+            if f.value.kind()? is .Object && f.value.opt_str_raw("sessionId")? is .Some(p) { parent = .Some(hash(p)) }
+        } else if k == b"message" && f.value.kind()? is .Object {
+            let m = f.value
+            while m.next_field()? is .Some(g) {
+                let n = g.key_raw
+                if n == b"id" { id = hash(g.value.as_str_raw()?) }
+                else if n == b"model" { model = g.value.as_str()? }
+                else if n == b"usage" && g.value.kind()? is .Object {
+                    found = .Some(tokens(g.value)?)
+                    if g.value.opt_str_raw("speed")? is .Some(speed) { fast = speed == b"fast" }
+                }
+            }
+        }
+    }
+    let .Some(t) = found else { return .None }
+    let .Some(at) = at_ms else { return .None }
+    if parent is .Some(p) && p != session { return .None }
+    // Without a request id, the blocks of one response share only their message and session.
+    let key = join(id, request ?? session)
+    .Some(ccusage2.ingest.Usage { key, at_ms: at, model: "claude/anthropic/$model${if fast { "-fast" } else { "" }}", sidechain, tokens: t })
+}
+
+priv fn digits(d: [u8], from: u64, to: u64) -> Option<i64> {
+    let n: i64 = 0
+    for i in from..to {
+        let b = d[i]
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// Unix milliseconds of `2026-01-02T03:04:05.678Z`, the one form Claude Code writes.
+pub fn millis(t: [u8]) -> Option<i64> {
+    if t.len() < 20 || t[t.len() - 1] != 'Z' { return .None }
+    let .Some(y) = digits(t, 0, 4) else { return .None }
+    let .Some(mo) = digits(t, 5, 7) else { return .None }
+    let .Some(d) = digits(t, 8, 10) else { return .None }
+    let .Some(h) = digits(t, 11, 13) else { return .None }
+    let .Some(mi) = digits(t, 14, 16) else { return .None }
+    let .Some(s) = digits(t, 17, 19) else { return .None }
+    let ms = if t.len() == 24 { digits(t, 20, 23) ?? 0 } else { 0 }
+    // Days from civil, with the year starting in March.
+    let ys = if mo <= 2 { y - 1 } else { y }
+    let mp = (mo + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let days = ys * 365 + ys / 4 - ys / 100 + ys / 400 + doy - 719_468
+    .Some(((days * 24 + h) * 60 + mi) * 60_000 + s * 1000 + ms)
+}
+
+test "timestamps" {
+    assert millis("1970-01-01T00:00:00.000Z") == .Some(0)
+    assert millis("2026-01-01T12:00:00.250Z") == .Some(1_767_268_800_250)
+    assert millis("2024-02-29T00:00:00Z") == .Some(1_709_164_800_000)
+    assert millis("yesterday").is_none()
+}
+
+test "reads usage and skips fork copies" {
+    let line = "{\"type\":\"assistant\",\"timestamp\":\"2026-01-01T12:00:00.250Z\",\"sessionId\":\"s\",\"requestId\":\"r\",\"isSidechain\":true,\"message\":{\"content\":[{\"usage\":{\"input_tokens\":9}}],\"id\":\"m\",\"model\":\"claude-opus-5\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"cache_creation_input_tokens\":7,\"cache_read_input_tokens\":5,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3,\"ephemeral_1h_input_tokens\":4}}}"
+    let own = "$line}"
+    assert has_usage(own)
+    let .Some(u) = parse(own)? else { assert false; return }
+    assert u.tokens == ccusage2.index.Tokens { input: 1, output: 2, write_5m: 3, write_1h: 4, read: 5 }
+    assert u.sidechain
+    assert u.key == join(hash(b"m"), hash(b"r"))
+    let copy = "$line,\"forkedFrom\":{\"sessionId\":\"other\"}}"
+    assert parse(copy)?.is_none()
+}
+
+test "the cache write total wins over a stale split" {
+    // Auto-compact copies a record with its totals zeroed but the old split kept.
+    let zeroed = std.json.Cursor.new("{\"cache_creation_input_tokens\":0,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3,\"ephemeral_1h_input_tokens\":4}}")
+    assert tokens(zeroed)?.total() == 0
+    let larger = std.json.Cursor.new("{\"cache_creation_input_tokens\":10,\"cache_creation\":{\"ephemeral_5m_input_tokens\":3,\"ephemeral_1h_input_tokens\":4}}")
+    assert tokens(larger)? == ccusage2.index.Tokens { write_5m: 6, write_1h: 4 }
+}

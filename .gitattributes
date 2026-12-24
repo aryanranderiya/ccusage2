@@ -1,1 +1,1 @@
-**/snapshots/*.snap -binary text eol=lf diff
+* text=auto eol=lf

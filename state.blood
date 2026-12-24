@@ -1,0 +1,135 @@
+/// What a run remembers: how far each source was read, and the running totals.
+namespace ccusage2.state
+
+const MAGIC: u64 = 0x3330_6567_6173_7563
+
+@derive(Copy, Eq, Show)
+pub struct Progress {
+    /// Where the next read starts: a byte after a newline, or a database row.
+    pub offset: u64
+    pub modified: i64
+}
+
+pub struct State {
+    pub files: Map<u64, Progress>
+    /// `agent/provider/model`, numbered by position.
+    pub models: Vec<str>
+    /// Totals by `cell(day, model, tokens)`.
+    pub cells: Map<u64, ccusage2.index.Tokens>
+    /// Hash of the time zone rules the days were computed with.
+    pub zone: u64
+}
+
+pub fn State.new() -> State {
+    State { files: Map.new(), models: [], cells: Map.new(), zone: 0 }
+}
+
+/// Prompt sizes above which some models charge more, by band.
+pub const BANDS: [u64; 4] = [0, 100_000, 200_000, 272_000]
+
+/// Where one message's usage is added up. Usage with a recorded cost is kept apart, since only
+/// the rest is priced from its tokens, and so is each band of prompt sizes.
+pub fn cell(day: u64, model: u16, t: ccusage2.index.Tokens) -> u64 {
+    let prompt = t.input + t.write_5m + t.write_1h + t.read
+    let band: u64 = 0
+    for i in 1..BANDS.len() { if prompt > BANDS[i] { band = i } }
+    day * 524_288 + model.to_u64() * 8 + band * 2 + (if t.billed > 0 { 1 } else { 0 })
+}
+pub fn cell_day(c: u64) -> u64 { c / 524_288 }
+pub fn cell_model(c: u64) -> u64 { c % 524_288 / 8 }
+pub fn cell_band(c: u64) -> u64 { c % 8 / 2 }
+pub fn cell_billed(c: u64) -> bool { c % 2 == 1 }
+
+pub fn State.find_model(s: State, name: str) -> Option<u16> {
+    for i in 0..s.models.len() {
+        if s.models[i] == name { return .Some(i.to_u16()) }
+    }
+    .None
+}
+
+pub fn path(dir: str) -> str { "$dir/state" }
+
+pub fn State.save(s: State, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path(dir), encode(s))?
+}
+
+pub fn State.add(mut s: State, at: u64, t: ccusage2.index.Tokens) {
+    s.cells.insert(at, (s.cells.lookup(at) ?? ccusage2.index.Tokens {}).plus(t))
+}
+
+pub fn State.subtract(mut s: State, at: u64, t: ccusage2.index.Tokens) {
+    s.cells.insert(at, (s.cells.lookup(at) ?? t).minus(t))
+}
+
+pub fn encode(s: State) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4096 + s.files.len() * 24 + s.cells.len() * 56)
+    for n in [MAGIC, s.zone, s.models.len(), s.files.len(), s.cells.len()] { out.push_u64_le(n) }
+    for i in 0..s.models.len() {
+        out.push_u64_le(s.models[i].len())
+        out.push_str(s.models[i])
+    }
+    s.files.for_each { k, p =>
+        out.push_u64_le(k)
+        out.push_u64_le(p.offset)
+        out.push_u64_le(p.modified.to_u64())
+    }
+    s.cells.for_each { k, t =>
+        out.push_u64_le(k)
+        out.push_u64_le(t.input)
+        out.push_u64_le(t.output)
+        out.push_u64_le(t.write_5m)
+        out.push_u64_le(t.write_1h)
+        out.push_u64_le(t.read)
+        out.push_u64_le(t.billed)
+    }
+    out
+}
+
+/// `.None` when the bytes are not a whole state of this version.
+pub fn decode(d: [u8]) -> Option<State> {
+    let r = std.bytes.Reader.new(d)
+    if r.u64_le()? != MAGIC { return .None }
+    let s = State.new()
+    s.zone = r.u64_le()?
+    let models = r.u64_le()?
+    let files = r.u64_le()?
+    let cells = r.u64_le()?
+    for _ in 0..models {
+        let len = r.u64_le()?
+        s.models.push(std.text.from_utf8_lossy(r.take(len)?))
+    }
+    for _ in 0..files {
+        let k = r.u64_le()?
+        s.files.insert(k, Progress { offset: r.u64_le()?, modified: r.u64_le()?.to_i64() })
+    }
+    for _ in 0..cells {
+        let k = r.u64_le()?
+        s.cells.insert(k, ccusage2.index.Tokens {
+            input: r.u64_le()?,
+            output: r.u64_le()?,
+            write_5m: r.u64_le()?,
+            write_1h: r.u64_le()?,
+            read: r.u64_le()?,
+            billed: r.u64_le()?,
+        })
+    }
+    .Some(s)
+}
+
+test "state survives encoding and a cut file is refused" {
+    let s = State.new()
+    s.zone = 9
+    s.models.push("claude/anthropic/claude-opus-5")
+    let .Some(m) = s.find_model("claude/anthropic/claude-opus-5") else { assert false; return }
+    s.files.insert(77, Progress { offset: 10, modified: 20 })
+    let at = cell(20_000, m, ccusage2.index.Tokens { read: 150_000, billed: 1 })
+    assert cell_day(at) == 20_000 && cell_model(at) == m.to_u64() && cell_billed(at) && cell_band(at) == 1
+    s.add(at, ccusage2.index.Tokens { input: 5, read: 6, billed: 7 })
+    s.subtract(at, ccusage2.index.Tokens { input: 1 })
+    let bytes = encode(s)
+    let .Some(back) = decode(bytes) else { assert false; return }
+    assert back.models[0] == "claude/anthropic/claude-opus-5"
+    assert back.files.lookup(77) == .Some(Progress { offset: 10, modified: 20 })
+    assert back.cells.lookup(at) == .Some(ccusage2.index.Tokens { input: 4, read: 6, billed: 7 })
+    assert decode(bytes.view_range(0, bytes.len() - 1)).is_none()
+}

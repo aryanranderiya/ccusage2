@@ -1,0 +1,160 @@
+/// Token usage and cost of Claude Code, OpenCode, Codex and Antigravity, per day, week or month.
+/// Each run reads only what the agents wrote since the last one.
+namespace ccusage2
+
+const VERSION: str = "1.0.0"
+const HELP: str = """
+ccusage2 [daily|weekly|monthly] [claude|opencode|codex|antigravity] [options]
+
+  --since DATE   first day, as 2026-12-25 or 20261225
+  --until DATE   last day
+  --last N       only the last N days, weeks or months with usage
+  --json         print JSON
+  --version      print the version
+
+"""
+
+priv fn update(dir: str, home: str, mut problems: Vec<str>) -> ccusage2.state.State needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open("$dir/lock", std.sys.OpenHow.ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, std.os.FlockMode.Exclusive)?
+
+    let state_path = ccusage2.state.path(dir)
+    let saved: Option<ccusage2.state.State> = if std.sys.Fs.exists(state_path)? { ccusage2.state.decode(std.sys.Fs.read(state_path)?) } else { .None }
+    // The index means nothing without the state's model names, so they start over together.
+    if saved.is_none() && std.sys.Fs.exists("$dir/index")? { std.sys.Fs.remove("$dir/index")? }
+    let s = saved ?? ccusage2.state.State.new()
+    let fd = ccusage2.index.open("$dir/index")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let rules = ccusage2.ingest.zone_rules()?
+    if std.sys.Fs.exists(ccusage2.ingest.dirty_path(dir))? || rules != s.zone {
+        ccusage2.ingest.recount(fd, mut s)?
+        s.zone = rules
+    }
+
+    let run = ccusage2.ingest.Run.new(move s, dir, std.sys.Fs.size(fd)? / ccusage2.index.SLOT)
+    let configured = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    let claude: Vec<str> = if configured.is_empty() { ["$home/.config/claude", "$home/.claude"] } else { configured.split(",") }
+    for root in claude { ccusage2.logs.scan("$root/projects", .Claude, fd, mut run)? }
+    let codex = std.sys.Env.var("CODEX_HOME") ?? "$home/.codex"
+    ccusage2.logs.scan("$codex/sessions", .Codex, fd, mut run)?
+    ccusage2.logs.scan("$codex/archived_sessions", .Codex, fd, mut run)?
+    let opencode = "$home/.local/share/opencode/opencode.db"
+    ccusage2.opencode.scan(opencode, fd, mut run) catch {
+        std.sys.IoError { path, kind } => fail std.sys.io(kind, path),
+        e => run.problems.push("$opencode: $e"),
+    }
+    for app in ["antigravity", "antigravity-cli", "antigravity-ide"] {
+        ccusage2.antigravity.scan("$home/.gemini/$app/conversations", fd, mut run)?
+    }
+
+    if run.changed {
+        run.state.save(dir)?
+        std.sys.Fs.remove(ccusage2.ingest.dirty_path(dir))?
+    }
+    problems.append_cloned(run.problems)
+    run.state
+}
+
+/// Looks up new models now, and has a separate process renew day-old prices for the next run.
+priv fn prices(dir: str, models: Vec<str>, mut problems: Vec<str>) -> ccusage2.prices.Book needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let book = ccusage2.prices.load(dir)
+    if book.lacks(models) {
+        ccusage2.prices.refresh(dir, models) catch {
+            std.sys.IoError { path, kind } => problems.push("could not fetch prices: $path: ${std.sys.IoKind.message(kind)}"),
+            std.sys.Nonzero { output } => problems.push("could not fetch prices: ${output.stderr.trim()}"),
+            std.json.Bad { .. } => problems.push("could not read the downloaded prices"),
+        }
+        return ccusage2.prices.load(dir)
+    }
+    if ccusage2.prices.is_stale(dir) {
+        renew_later() catch {
+            std.sys.IoError { kind, .. } => problems.push("could not renew prices: ${std.sys.IoKind.message(kind)}"),
+            std.sys.Nonzero { output } => problems.push("could not renew prices: ${output.stderr.trim()}"),
+        }
+    }
+    book
+}
+
+priv fn renew_later() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "\"$$0\" refresh-prices >/dev/null 2>&1 &")
+    std.sys.arg(mut cmd, std.sys.Process.self_path()?)
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn day_number(text: str) -> Option<u64> {
+    let dashed = if text.len() == 8 { "${text[0..4]}-${text[4..6]}-${text[6..8]}" } else { text.clone() }
+    let d = std.time.parse_date(dashed) catch { std.Malformed { .. } => return .None }
+    .Some(std.time.days_from_civil(d).to_u64())
+}
+
+struct Bad { message: str }
+
+struct Options {
+    query: ccusage2.report.Query
+    json: bool = false
+}
+
+priv fn options(args: Vec<str>) -> Options fails { Bad } {
+    let o = Options { query: ccusage2.report.Query {} }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let value = args.get_cloned(i + 1) ?? ""
+        i += 1
+        match a {
+            "daily" => { o.query.period = .Day }
+            "weekly" => { o.query.period = .Week }
+            "monthly" => { o.query.period = .Month }
+            "claude" | "opencode" | "codex" | "antigravity" => { o.query.agent = a }
+            "--json" | "-j" => { o.json = true }
+            "--since" | "-s" | "--until" | "-u" => {
+                let .Some(day) = day_number(value) else { fail Bad { message: "$a needs a date such as 2026-12-25" } }
+                if a == "--since" || a == "-s" { o.query.from = day } else { o.query.to = day }
+                i += 1
+            }
+            "--last" => {
+                o.query.last = std.num.parse_u64(value) catch { _ => fail Bad { message: "--last needs a number" } }
+                i += 1
+            }
+            _ => fail Bad { message: "unknown argument $a" },
+        }
+    }
+    o
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let args = std.os.args()
+    try {
+        if args.contains("--help") || args.contains("-h") { std.sys.Stdio.write_out(HELP)?; return 0 }
+        if args.contains("--version") || args.contains("-v") { std.sys.Stdio.write_out("ccusage2 $VERSION\n")?; return 0 }
+        let home = std.sys.Env.var("HOME") ?? "."
+        let base = std.sys.Env.var("XDG_CACHE_HOME") ?? "$home/.cache"
+        let dir = "$base/ccusage2"
+        if args.contains("refresh-prices") {
+            let saved = ccusage2.state.decode(std.sys.Fs.read("$dir/state")?) ?? ccusage2.state.State.new()
+            ccusage2.prices.refresh(dir, saved.models)?
+            return 0
+        }
+        let o = options(args)?
+        let problems: Vec<str> = []
+        let s = update(dir, home, mut problems)?
+        let book = prices(dir, s.models, mut problems)
+        let missing: Vec<str> = []
+        if std.sys.Stdio.is_tty(1) && std.sys.Env.var("NO_COLOR").is_none() { o.query.color = true }
+        if std.sys.Env.var("COLUMNS") is .Some(columns) { o.query.width = std.num.clamp(std.num.parse_u64(columns) ?? 110, 80, 124) }
+        let out = if o.json { ccusage2.report.json(s, book, o.query, mut missing) } else { ccusage2.report.table(s, book, o.query, mut missing) }
+        std.sys.Stdio.write_out(out)?
+        for m in missing { std.sys.Stdio.eprintln("No price listed for $m, so its cost is left out") }
+        for p in problems { std.sys.Stdio.eprintln("Warning: $p") }
+        0
+    } catch {
+        Bad { message } => { std.sys.Stdio.eprintln("ccusage2: $message (see --help)"); 2 }
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("ccusage2: $path: ${std.sys.IoKind.message(kind)}"); 1 }
+        std.sys.Nonzero { output } => { std.sys.Stdio.eprintln("ccusage2: ${output.stderr.trim()}"); 1 }
+        std.json.Bad { .. } => { std.sys.Stdio.eprintln("ccusage2: the downloaded prices are not valid JSON"); 1 }
+    }
+}

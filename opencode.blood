@@ -1,0 +1,147 @@
+/// OpenCode keeps one row per message in SQLite; only rows added since the last run are read.
+namespace ccusage2.opencode
+
+const BATCH: u64 = 100
+/// A message still without tokens after a day failed, and won't be waited for.
+const PENDING_MS: i64 = 86_400_000
+
+struct Fork {
+    session: Vec<u8>
+    /// Messages up to this number were copied from the parent session.
+    copied: i64
+}
+
+priv fn int(rows: bsqlite.RowSet, row: u64, column: u64) -> Option<i64> {
+    let .Some(v) = rows.cell(row, column) else { return .None }
+    match v { .Int(n) => .Some(n), _ => .None }
+}
+
+priv fn text(rows: bsqlite.RowSet, row: u64, column: u64) -> Vec<u8> {
+    let .Some(v) = rows.cell(row, column) else { return [] }
+    match v { .Text(t) => t.clone(), _ => [] }
+}
+
+pub fn scan(path: str, fd: std.os.Fd, mut run: ccusage2.ingest.Run) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    if !std.sys.Fs.exists(path)? { return }
+    let modified = std.sys.Fs.stat(path)?.modified.ns
+    let wal = "$path-wal"
+    if std.sys.Fs.exists(wal)? { modified = std.num.max(modified, std.sys.Fs.stat(wal)?.modified.ns) }
+    let key = ccusage2.transcript.hash(path)
+    let before = run.state.files.lookup(key) ?? ccusage2.state.Progress { offset: 0, modified: 0 }
+    if before.modified == modified { return }
+    run.begin()?
+
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let forks = forks(mut db)?
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let next = before.offset
+    let pending: Option<u64> = .None
+    while true {
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(next.to_i64())]
+        let rows = db.query_params("SELECT rowid, id, session_id, seq, type, data FROM session_message WHERE rowid >= ? ORDER BY rowid LIMIT 100", params)?
+        for i in 0..rows.len() {
+            let row = (int(rows, i, 0) ?? 0).to_u64()
+            next = row + 1
+            let kind = text(rows, i, 4)
+            if kind != b"assistant" && kind != b"compaction" { continue }
+            let session = text(rows, i, 2)
+            if is_copy(forks, session, int(rows, i, 3) ?? 0) { continue }
+            let data = text(rows, i, 5)
+            let parsed = parse(text(rows, i, 1), data) catch {
+                std.json.Bad { .. } => { run.problems.push("$path: message row $row is not valid JSON"); continue }
+            }
+            match parsed {
+                .Usage(u) => run.record(fd, u)?,
+                .Pending { at_ms } => {
+                    if pending.is_none() && now - at_ms < PENDING_MS { pending = .Some(row) }
+                }
+                .Nothing => {}
+            }
+        }
+        if rows.len() < BATCH { break }
+    }
+    run.state.files.insert(key, ccusage2.state.Progress { offset: pending ?? next, modified })
+}
+
+priv fn is_copy(forks: Vec<Fork>, session: [u8], seq: i64) -> bool {
+    for i in 0..forks.len() {
+        if forks[i].session == session { return seq <= forks[i].copied }
+    }
+    false
+}
+
+/// A fork starts with copies of its parent's messages, which the parent already counts.
+priv fn forks(mut db: bsqlite.Database) -> Vec<Fork> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<Fork> = []
+    let rows = db.query("SELECT id, fork_session_id, fork_boundary FROM session_v2 WHERE fork_session_id IS NOT NULL AND fork_boundary IS NOT NULL")?
+    for i in 0..rows.len() {
+        let boundary = text(rows, i, 2)
+        let c = std.json.Cursor.new(boundary)
+        let message = (c.opt_str("messageID") ?? Option.None) ?? ""
+        let kind = (c.opt_str("type") ?? Option.None) ?? ""
+        let inclusive = kind == "through"
+        let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(text(rows, i, 1)), bsqlite.OwnedVal.Text(std.bytes.of_str(message))]
+        let at = db.query_params("SELECT seq FROM session_message WHERE session_id = ? AND id = ?", params)?
+        if int(at, 0, 0) is .Some(seq) {
+            out.push(Fork { session: text(rows, i, 0), copied: if inclusive { seq } else { seq - 1 } })
+        }
+    }
+    out
+}
+
+pub enum Message {
+    Usage(ccusage2.ingest.Usage)
+    /// Still being written.
+    Pending { at_ms: i64 }
+    Nothing
+}
+
+pub fn parse(id: [u8], data: [u8]) -> Message fails { std.json.Bad } {
+    let at_ms: i64 = 0
+    let provider = "unknown"
+    let model = "unknown"
+    let failed = false
+    let cost = 0.0
+    let found: Option<ccusage2.index.Tokens> = .None
+    let c = std.json.Cursor.new(data)
+    while c.next_field()? is .Some(f) {
+        let k = f.key_raw
+        if k == b"time" { at_ms = f.value.i64_or("created", 0)? }
+        else if k == b"status" { failed = f.value.as_str_raw()? == b"failed" }
+        else if k == b"cost" { cost = f.value.as_f64() ?? 0.0 }
+        else if k == b"model" && f.value.kind()? is .Object {
+            provider = f.value.str_or("providerID", provider)?
+            model = f.value.str_or("id", model)?
+        } else if k == b"tokens" && f.value.kind()? is .Object {
+            let t = ccusage2.index.Tokens {
+                input: f.value.u64_or("input", 0)?,
+                output: f.value.u64_or("output", 0)? + f.value.u64_or("reasoning", 0)?,
+            }
+            if f.value.opt_field("cache")? is .Some(cache) {
+                t.read = cache.u64_or("read", 0)?
+                t.write_5m = cache.u64_or("write", 0)?
+            }
+            found = .Some(t)
+        }
+    }
+    // Claude Code logs these turns itself.
+    if failed || provider == "claude-agent" { return .Nothing }
+    let .Some(t) = found else { return .Pending { at_ms } }
+    t.billed = (cost * 1_000_000.0 + 0.5).to_u64()
+    .Usage(ccusage2.ingest.Usage {
+        key: ccusage2.transcript.join(ccusage2.transcript.hash(b"opencode"), ccusage2.transcript.hash(id)),
+        at_ms,
+        model: "opencode/$provider/$model",
+        tokens: t,
+    })
+}
+
+test "reads tokens, recorded cost and provider" {
+    let data = "{\"time\":{\"created\":1792069827333},\"model\":{\"id\":\"muse\",\"providerID\":\"opencode-go\"},\"content\":[{\"cost\":9}],\"cost\":0.001745,\"tokens\":{\"input\":560,\"output\":1784,\"reasoning\":3625,\"cache\":{\"read\":303601,\"write\":2}}}"
+    let .Usage(u) = parse("m1", data)? else { assert false; return }
+    assert u.model == "opencode/opencode-go/muse"
+    assert u.tokens == ccusage2.index.Tokens { input: 560, output: 5409, read: 303601, write_5m: 2, billed: 1745 }
+    assert parse("m2", "{\"time\":{\"created\":5}}")? is .Pending { .. }
+    assert parse("m3", "{\"time\":{\"created\":5},\"status\":\"failed\"}")? is .Nothing
+}

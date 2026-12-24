@@ -1,0 +1,6 @@
+Package {
+    name: "ccusage2"
+    version: "1.0.0"
+    entry: "ccusage2.main"
+    deps: [Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+}

@@ -1,0 +1,75 @@
+/// Codex rollouts: `token_count` events carry the usage, earlier lines name the model.
+namespace ccusage2.codex
+
+/// Reads a whole rollout, since the model comes from its start; the index drops repeats.
+pub fn read(path: str, fd: std.os.Fd, mut buf: std.bytes.Bytes, mut run: ccusage2.ingest.Run) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    buf.clear()
+    let model = "unknown"
+    let done: u64 = 0
+    let scanned: u64 = 0
+    while ccusage2.logs.fill(file, done, mut buf)? {
+        let start: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(buf, std.num.max(start, scanned), buf.len(), '\n')
+            if end == buf.len() { break }
+            let line = buf.view_range(start, end)
+            if contains(line, b"\"turn_context\"") || contains(line, b"\"token_count\"") {
+                let parsed: Option<ccusage2.ingest.Usage> = parse(line, mut model) catch {
+                    std.json.Bad { .. } => { run.problems.push("$path: a usage line is not valid JSON"); .None }
+                }
+                if parsed is .Some(u) { run.record(fd, u)? }
+            }
+            start = end + 1
+        }
+        buf.consume(start)
+        done += start
+        scanned = buf.len()
+    }
+    done
+}
+
+priv fn contains(line: [u8], needle: [u8]) -> bool {
+    std.bytes.find(line, 0, line.len(), needle) < line.len()
+}
+
+pub fn parse(line: [u8], mut model: str) -> Option<ccusage2.ingest.Usage> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(line)
+    let .Some(payload) = doc.opt_field("payload")? else { return .None }
+    if doc.str_or("type", "")? == "turn_context" {
+        if payload.opt_str("model")? is .Some(name) { model = name }
+        return .None
+    }
+    if payload.str_or("type", "")? != "token_count" { return .None }
+    let .Some(info) = payload.opt_field("info")? else { return .None }
+    let .Some(last) = info.opt_field("last_token_usage")? else { return .None }
+    let .Some(total) = info.opt_field("total_token_usage")? else { return .None }
+    let .Some(at_ms) = ccusage2.transcript.millis(doc.field("timestamp")?.as_str_raw()?) else { return .None }
+    let input = last.u64_or("input_tokens", 0)?
+    let cached = std.num.min(last.u64_or("cached_input_tokens", 0)?, input)
+    let written = std.num.min(last.u64_or("cache_write_input_tokens", 0)?, input - cached)
+    let output = last.u64_or("output_tokens", 0)?
+    // Codex repeats events and copies them into forked rollouts; the running totals identify one.
+    let key = ccusage2.transcript.hash(b"codex")
+    for n in [total.u64_or("input_tokens", 0)?, total.u64_or("cached_input_tokens", 0)?, total.u64_or("output_tokens", 0)?, input, cached, output] {
+        key = ccusage2.transcript.join(key, n)
+    }
+    .Some(ccusage2.ingest.Usage {
+        key,
+        at_ms,
+        model: "codex/openai/$model",
+        tokens: ccusage2.index.Tokens { input: input - cached - written, output, write_5m: written, read: cached },
+    })
+}
+
+test "splits cached input and keys on the running total" {
+    let model = "unknown"
+    assert parse("{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-luna\"}}", mut model)?.is_none()
+    let event = "{\"timestamp\":\"2026-11-13T16:38:44.993Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":69001,\"cached_input_tokens\":36224,\"output_tokens\":317},\"last_token_usage\":{\"input_tokens\":39582,\"cached_input_tokens\":29312,\"output_tokens\":199}}}}"
+    let .Some(u) = parse(event, mut model)? else { assert false; return }
+    assert u.model == "codex/openai/gpt-6-luna"
+    assert u.tokens == ccusage2.index.Tokens { input: 10270, output: 199, read: 29312 }
+    let .Some(copy) = parse(event.replace("16:38", "17:00"), mut model)? else { assert false; return }
+    assert copy.key == u.key
+}

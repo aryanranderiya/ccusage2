@@ -1,0 +1,78 @@
+/// Agents that append to JSONL logs: Claude Code and Codex.
+namespace ccusage2.logs
+
+const CHUNK: u64 = 262_144
+
+struct Log {
+    path: str
+    len: u64
+    modified: i64
+}
+
+@derive(Copy)
+pub enum Agent { Claude, Codex }
+
+priv fn walk(dir: str, mut found: Vec<Log>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            walk(path, mut found)?
+        } else if e.name.ends_with(".jsonl") {
+            let st = std.sys.Fs.stat(path)?
+            found.push(Log { path, len: st.len, modified: st.modified.ns })
+        }
+    }
+}
+
+/// Reads what was appended to every log under `root` since the last run.
+pub fn scan(root: str, agent: Agent, fd: std.os.Fd, mut run: ccusage2.ingest.Run) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { return }
+    let found: Vec<Log> = []
+    walk(root, mut found)?
+    let buf = std.bytes.Bytes.new()
+    for log in found {
+        let key = ccusage2.transcript.hash(log.path)
+        let before = run.state.files.lookup(key) ?? ccusage2.state.Progress { offset: 0, modified: 0 }
+        if before.modified == log.modified { continue }
+        run.begin()?
+        // A shorter file was rewritten; the index drops what repeats.
+        let from = if log.len < before.offset { 0 } else { before.offset }
+        let offset = match agent {
+            .Claude => read_claude(log.path, from, fd, mut buf, mut run)?,
+            .Codex => ccusage2.codex.read(log.path, fd, mut buf, mut run)?,
+        }
+        run.state.files.insert(key, ccusage2.state.Progress { offset, modified: log.modified })
+    }
+}
+
+/// Moves whole lines through `buf`: reads the next chunk after `done`, and says whether any came.
+pub fn fill(file: std.os.Fd, done: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_at(file, done + buf.len(), CHUNK, mut buf)? > 0
+}
+
+priv fn read_claude(path: str, from: u64, fd: std.os.Fd, mut buf: std.bytes.Bytes, mut run: ccusage2.ingest.Run) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    buf.clear()
+    let done = from
+    let scanned: u64 = 0
+    while fill(file, done, mut buf)? {
+        let start: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(buf, std.num.max(start, scanned), buf.len(), '\n')
+            if end == buf.len() { break }
+            let line = buf.view_range(start, end)
+            if ccusage2.transcript.has_usage(line) {
+                let parsed: Option<ccusage2.ingest.Usage> = ccusage2.transcript.parse(line) catch {
+                    std.json.Bad { .. } => { run.problems.push("$path: a usage line is not valid JSON"); .None }
+                }
+                if parsed is .Some(u) { run.record(fd, u)? }
+            }
+            start = end + 1
+        }
+        buf.consume(start)
+        done += start
+        scanned = buf.len()
+    }
+    done
+}

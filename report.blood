@@ -1,0 +1,265 @@
+/// Turns the totals into the grouped view, or JSON shaped like ccusage's.
+namespace ccusage2.report
+
+@derive(Copy)
+pub enum Period { Day, Week, Month }
+
+pub struct Query {
+    pub period: Period = Period.Day
+    /// Only this agent, or every agent when empty.
+    pub agent: str = ""
+    pub from: u64 = 0
+    pub to: u64 = 1_000_000
+    pub last: u64 = 0
+    pub color: bool = false
+    pub width: u64 = 110
+}
+
+struct Line {
+    period: str
+    agent: str
+    model: str
+    tokens: ccusage2.index.Tokens
+    cost: f64
+}
+
+/// Part `i` of `agent/provider/model`.
+priv fn part(name: str, i: u64) -> str {
+    let first = name.find("/") ?? 0
+    let second = name.find_from("/", first + 1) ?? first
+    if i == 0 { name[0..first].clone() } else { name[second + 1..name.len()].clone() }
+}
+
+pub fn label(day: u64, period: Period) -> str {
+    let d = std.time.civil_from_days(day.to_i64())
+    match period {
+        .Day => std.time.format_date(d),
+        // 1970-01-01 was a Thursday; weeks start on Monday.
+        .Week => std.time.format_date(std.time.civil_from_days((day - (day + 3) % 7).to_i64())),
+        .Month => { let text = std.time.format_date(d); text[0..7].clone() }
+    }
+}
+
+/// One line per period, agent and model, in that order, dearest model first.
+priv fn collect(s: ccusage2.state.State, book: ccusage2.prices.Book, q: Query, mut missing: Vec<str>) -> Vec<Line> {
+    let keys: Vec<u64> = []
+    s.cells.for_each { k, t => if t.total() > 0 { keys.push(k) } }
+    let at: Map<str, u64> = Map.new()
+    let lines: Vec<Line> = []
+    for k in keys {
+        let day = ccusage2.state.cell_day(k)
+        let name = s.models[ccusage2.state.cell_model(k)].clone()
+        let agent = part(name, 0)
+        if day < q.from || day > q.to || (!q.agent.is_empty() && agent != q.agent) { continue }
+        let t = s.cells.lookup(k) ?? ccusage2.index.Tokens {}
+        let cost = t.billed.to_f64() / 1_000_000.0
+        if !ccusage2.state.cell_billed(k) {
+            if (book.known.lookup(name) ?? Option.None) is .Some(p) { cost = p.cost(t, ccusage2.state.BANDS[ccusage2.state.cell_band(k)]) }
+            else if !missing.contains(name) { missing.push(name.clone()) }
+        }
+        let period = label(day, q.period)
+        let model = part(name, 2)
+        let id = "$period $agent $model"
+        if at.lookup(id) is .Some(i) {
+            lines[i].tokens = lines[i].tokens.plus(t)
+            lines[i].cost += cost
+        } else {
+            at.insert(id, lines.len())
+            lines.push(Line { period, agent, model, tokens: t, cost })
+        }
+    }
+    lines.sort_by { a, b =>
+        let by_period = a.period.cmp(b.period)
+        if by_period != Ordering.Equal { by_period }
+        else if a.agent != b.agent { a.agent.cmp(b.agent) }
+        else if a.cost != b.cost { if a.cost > b.cost { Ordering.Less } else { Ordering.Greater } }
+        else { a.model.cmp(b.model) }
+    }
+    if q.last > 0 {
+        let periods: u64 = 0
+        let start = lines.len()
+        while start > 0 {
+            if start == lines.len() || lines[start - 1].period != lines[start].period {
+                if periods == q.last { break }
+                periods += 1
+            }
+            start -= 1
+        }
+        let kept: Vec<Line> = []
+        for line in lines {
+            if start > 0 { start -= 1 } else { kept.push(line.clone()) }
+        }
+        return kept
+    }
+    lines
+}
+
+/// `1234567` as `1,234,567`.
+pub fn grouped(n: u64) -> str {
+    let plain = "$n"
+    let out = ""
+    for i in 0..plain.len() {
+        if i > 0 && (plain.len() - i) % 3 == 0 { out.push(",") }
+        out.push(plain[i..i + 1])
+    }
+    out
+}
+
+pub fn dollars(x: f64) -> str {
+    let cents = (x * 100.0 + 0.5).to_u64()
+    let rest = cents % 100
+    let pad = if rest < 10 { "0" } else { "" }
+    "$$${grouped(cents / 100)}.$pad$rest"
+}
+
+/// `61750000` as `61.75M`.
+pub fn short(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1_000_000 { return "${(n + 500) / 1000}k" }
+    let unit = if n < 1_000_000_000 { "M" } else { "B" }
+    let hundredths = if n < 1_000_000_000 { (n + 5000) / 10_000 } else { (n + 5_000_000) / 10_000_000 }
+    let rest = hundredths % 100
+    let pad = if rest < 10 { "0" } else { "" }
+    "${hundredths / 100}.$pad$rest$unit"
+}
+
+priv fn paint(mut out: std.bytes.Bytes, q: Query, code: str, text: str) {
+    if q.color { out.push_str("\x1b[${code}m$text\x1b[0m") } else { out.push_str(text) }
+}
+
+priv fn pad(width: u64, used: u64) -> str {
+    let out = ""
+    for _ in used..std.num.max(width, used) { out.push(" ") }
+    out
+}
+
+const TOKENS_WIDTH: u64 = 9
+const COST_WIDTH: u64 = 12
+
+/// `left`, a rule of `fill` up to the right-hand columns, then tokens and cost.
+priv fn heading(mut out: std.bytes.Bytes, q: Query, code: str, left: str, fill: str, t: ccusage2.index.Tokens, cost: f64) {
+    paint(mut out, q, code, left)
+    let used = left.len() + 2 + TOKENS_WIDTH + 1 + COST_WIDTH
+    let rule = ""
+    for _ in used..std.num.max(q.width, used) { rule.push(fill) }
+    out.push_byte(' ')
+    paint(mut out, q, "90", rule)
+    amounts(mut out, q, t, cost)
+}
+
+priv fn amounts(mut out: std.bytes.Bytes, q: Query, t: ccusage2.index.Tokens, cost: f64) {
+    let total = short(t.total())
+    let money = dollars(cost)
+    out.push_str(pad(TOKENS_WIDTH + 1, total.len()))
+    paint(mut out, q, "34", total)
+    out.push_str(pad(COST_WIDTH + 1, money.len()))
+    paint(mut out, q, "32", money)
+    out.push_byte('\n')
+}
+
+@derive(Copy)
+struct Sum {
+    tokens: ccusage2.index.Tokens
+    cost: f64
+}
+
+/// The total of the lines from `i` that share its period, and its agent too when asked.
+priv fn sum_from(lines: Vec<Line>, i: u64, by_agent: bool) -> Sum {
+    let s = Sum { tokens: ccusage2.index.Tokens {}, cost: 0.0 }
+    for j in i..lines.len() {
+        if lines[j].period != lines[i].period || (by_agent && lines[j].agent != lines[i].agent) { break }
+        s.tokens = s.tokens.plus(lines[j].tokens)
+        s.cost += lines[j].cost
+    }
+    s
+}
+
+pub fn table(s: ccusage2.state.State, book: ccusage2.prices.Book, q: Query, mut missing: Vec<str>) -> std.bytes.Bytes {
+    let lines = collect(s, book, q, mut missing)
+    let out = std.bytes.Bytes.with_capacity(65_536)
+    let name_width: u64 = 8
+    for i in 0..lines.len() { name_width = std.num.max(name_width, std.num.min(lines[i].model.len(), 30)) }
+    let all = Sum { tokens: ccusage2.index.Tokens {}, cost: 0.0 }
+    let periods: u64 = 0
+    for i in 0..lines.len() {
+        let new_period = i == 0 || lines[i].period != lines[i - 1].period
+        if new_period {
+            let sum = sum_from(lines, i, false)
+            if i > 0 { out.push_byte('\n') }
+            heading(mut out, q, "1;36", " ${lines[i].period}", "\u{2500}", sum.tokens, sum.cost)
+            all.tokens = all.tokens.plus(sum.tokens)
+            all.cost += sum.cost
+            periods += 1
+        }
+        if new_period || lines[i].agent != lines[i - 1].agent {
+            let sum = sum_from(lines, i, true)
+            out.push_byte('\n')
+            heading(mut out, q, "1", "   ${lines[i].agent}", ".", sum.tokens, sum.cost)
+        }
+        let t = lines[i].tokens
+        let left = "      ${lines[i].model}${pad(name_width, lines[i].model.len())}"
+        let input = "in ${short(t.input)}"
+        let output = "out ${short(t.output)}"
+        let written = t.write_5m + t.write_1h
+        let cached = if written > 0 { "cached +${short(written)} / ${short(t.read)}" } else { "cached ${short(t.read)}" }
+        left.push("${pad(11, input.len())}$input${pad(13, output.len())}$output")
+        out.push_str(left)
+        let tail = TOKENS_WIDTH + COST_WIDTH + 3
+        paint(mut out, q, "90", "${pad(std.num.max(q.width, left.len() + tail + cached.len() + 2) - left.len() - tail, cached.len())}$cached")
+        amounts(mut out, q, t, lines[i].cost)
+    }
+    if lines.is_empty() { out.push_str("No usage found.\n"); return out }
+    let unit = match q.period { .Day => "days", .Week => "weeks", .Month => "months" }
+    out.push_byte('\n')
+    heading(mut out, q, "1", "  TOTAL  $periods $unit", "\u{2500}", all.tokens, all.cost)
+    out
+}
+
+priv fn fields(mut out: std.bytes.Bytes, t: ccusage2.index.Tokens, cost: f64, cost_name: str) {
+    out.push_str("\"inputTokens\":${t.input},\"outputTokens\":${t.output},\"cacheCreationTokens\":${t.write_5m + t.write_1h},\"cacheReadTokens\":${t.read},\"totalTokens\":${t.total()},\"$cost_name\":$cost")
+}
+
+pub fn json(s: ccusage2.state.State, book: ccusage2.prices.Book, q: Query, mut missing: Vec<str>) -> std.bytes.Bytes {
+    let lines = collect(s, book, q, mut missing)
+    let out = std.bytes.Bytes.with_capacity(262_144)
+    let name = match q.period { .Day => "daily", .Week => "weekly", .Month => "monthly" }
+    out.push_str("{\"$name\":[")
+    let all = Sum { tokens: ccusage2.index.Tokens {}, cost: 0.0 }
+    for i in 0..lines.len() {
+        let new_period = i == 0 || lines[i].period != lines[i - 1].period
+        if new_period {
+            let sum = sum_from(lines, i, false)
+            all.tokens = all.tokens.plus(sum.tokens)
+            all.cost += sum.cost
+            if i > 0 { out.push_str("]},") }
+            out.push_str("{\"period\":\"${lines[i].period}\",")
+            fields(mut out, sum.tokens, sum.cost, "totalCost")
+            out.push_str(",\"modelBreakdowns\":[")
+        } else {
+            out.push_byte(',')
+        }
+        out.push_str("{\"agent\":\"${lines[i].agent}\",\"modelName\":")
+        std.json.push_str(mut out, lines[i].model)
+        out.push_byte(',')
+        fields(mut out, lines[i].tokens, lines[i].cost, "cost")
+        out.push_byte('}')
+    }
+    if !lines.is_empty() { out.push_str("]}") }
+    out.push_str("],\"totals\":{")
+    fields(mut out, all.tokens, all.cost, "totalCost")
+    out.push_str("}}\n")
+    out
+}
+
+test "numbers for people" {
+    assert grouped(1_234_567) == "1,234,567"
+    assert dollars(1234.056) == "$$1,234.06"
+    assert short(999) == "999" && short(1500) == "2k" && short(61_750_000) == "61.75M" && short(156_390_000_000) == "156.39B"
+}
+
+test "weeks start on Monday" {
+    // 2026-12-25 is a Friday.
+    let day = std.time.days_from_civil(std.time.parse_date("2026-12-25")?).to_u64()
+    assert label(day, .Week) == "2026-12-21"
+    assert label(day, .Month) == "2026-12"
+}

@@ -1,0 +1,214 @@
+/// Prices for the models actually used, from LiteLLM first and models.dev for what it lacks.
+/// Both catalogues are megabytes, so only the resolved prices are read on a normal run.
+namespace ccusage2.prices
+
+const LITELLM: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+const MODELS_DEV: str = "https://models.dev/api.json"
+const DAY_NS: i64 = 86_400_000_000_000
+/// Where to look on models.dev when an agent does not say who served a model.
+const VENDORS: [str; 8] = ["anthropic", "openai", "google", "zai", "deepseek", "moonshotai", "xai", "opencode"]
+
+/// USD per token.
+@derive(Copy, Show, Eq)
+pub struct Rates {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub write_5m: f64 = 0.0
+    pub write_1h: f64 = 0.0
+    pub read: f64 = 0.0
+}
+
+pub struct Price {
+    pub base: Rates
+    /// Prompts above this many tokens pay `long` for the whole request; 0 when there is no such rate.
+    pub threshold: u64 = 0
+    pub long: Rates = Rates {}
+}
+
+/// The cost of usage whose prompts were all larger than `prompt_floor`.
+pub fn Price.cost(p: Price, t: ccusage2.index.Tokens, prompt_floor: u64) -> f64 {
+    let r = if p.threshold > 0 && prompt_floor >= p.threshold { p.long } else { p.base }
+    t.input.to_f64() * r.input + t.output.to_f64() * r.output + t.write_5m.to_f64() * r.write_5m
+        + t.write_1h.to_f64() * r.write_1h + t.read.to_f64() * r.read
+}
+
+priv fn Rates.times(r: Rates, by: f64) -> Rates {
+    Rates { input: r.input * by, output: r.output * by, write_5m: r.write_5m * by, write_1h: r.write_1h * by, read: r.read * by }
+}
+
+pub struct Book {
+    /// `.None` is a model neither catalogue lists.
+    pub known: Map<str, Option<Price>>
+}
+
+priv fn book_path(dir: str) -> str { "$dir/prices" }
+
+pub fn load(dir: str) -> Book needs { std.sys.Fs } {
+    let known: Map<str, Option<Price>> = Map.new()
+    let text = std.sys.Fs.read_text(book_path(dir)) ?? ""
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() == 2 { known.insert(f[0].clone(), .None) }
+        if f.len() == 12 {
+            known.insert(f[0].clone(), .Some(Price {
+                base: rates(f, 1),
+                threshold: std.num.parse_u64(f[6]) ?? 0,
+                long: rates(f, 7),
+            }))
+        }
+    }
+    Book { known }
+}
+
+priv fn rates(f: Vec<str>, at: u64) -> Rates {
+    Rates { input: number(f[at]), output: number(f[at + 1]), write_5m: number(f[at + 2]), write_1h: number(f[at + 3]), read: number(f[at + 4]) }
+}
+
+priv fn number(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+priv fn push_rates(mut out: std.bytes.Bytes, r: Rates) {
+    for x in [r.input, r.output, r.write_5m, r.write_1h, r.read] { out.push_str("\t$x") }
+}
+
+/// Whether some model has never been looked up.
+pub fn Book.lacks(b: Book, models: Vec<str>) -> bool {
+    for i in 0..models.len() {
+        if !b.known.contains(models[i]) { return true }
+    }
+    false
+}
+
+pub fn is_stale(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st = std.sys.Fs.stat(book_path(dir)) catch { std.sys.IoError { .. } => return true }
+    std.sys.Clock.wall().ns - st.modified.ns > DAY_NS
+}
+
+/// Downloads both catalogues and looks every model up again.
+pub fn refresh(dir: str, models: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let litellm = "$dir/litellm.json"
+    let models_dev = "$dir/models-dev.json"
+    download(LITELLM, litellm)?
+    download(MODELS_DEV, models_dev)?
+    let a = std.sys.Fs.read(litellm)?
+    let b = std.sys.Fs.read(models_dev)?
+    std.sys.Fs.remove(litellm)?
+    std.sys.Fs.remove(models_dev)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..models.len() {
+        out.push_str(models[i])
+        if resolve(models[i], a, b)? is .Some(p) {
+            push_rates(mut out, p.base)
+            out.push_str("\t${p.threshold}")
+            push_rates(mut out, p.long)
+        } else {
+            out.push_str("\t?")
+        }
+        out.push_byte('\n')
+    }
+    std.sys.Fs.write_atomic(book_path(dir), out)?
+}
+
+priv fn download(url: str, to: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/usr/bin/curl")
+    for a in ["-fsSL", "--compressed", "--max-time", "20", "-o", to.clone(), url.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// `name` is `agent/provider/model`; the model itself may contain slashes.
+pub fn resolve(name: str, litellm: [u8], models_dev: [u8]) -> Option<Price> fails { std.json.Bad } {
+    let first = name.find("/") ?? 0
+    let second = name.find_from("/", first + 1) ?? first
+    let agent = name[0..first].clone()
+    let provider = name[first + 1..second].clone()
+    let model = name[second + 1..name.len()].clone()
+    if model == "<synthetic>" { return .Some(Price { base: Rates {} }) }
+    for id in spellings(model) {
+        // OpenCode names who served the message, and only models.dev has its own rates.
+        if agent == "opencode" {
+            if from_models_dev(models_dev, provider, id)? is .Some(p) { return .Some(p) }
+        }
+        for prefix in ["", "gemini/", "zai/", "deepseek/", "xai/"] {
+            if from_litellm(litellm, "$prefix$id")? is .Some(p) { return .Some(p) }
+        }
+        for v in VENDORS {
+            if from_models_dev(models_dev, v, id)? is .Some(p) { return .Some(p) }
+        }
+    }
+    if model.ends_with("-fast") {
+        let base = model[0..model.len() - 5].clone()
+        let doc = std.json.Cursor.new(litellm)
+        if doc.opt_field(base)? is .Some(e) && e.opt_field("provider_specific_entry")? is .Some(extra) && extra.opt_f64("fast")? is .Some(by)
+            && from_litellm(litellm, base)? is .Some(p) {
+            return .Some(Price { base: p.base.times(by), threshold: p.threshold, long: p.long.times(by) })
+        }
+    }
+    .None
+}
+
+/// The id, then the id without the effort level Antigravity adds.
+priv fn spellings(model: str) -> Vec<str> {
+    let out = [model.clone()]
+    for effort in ["-extra-low", "-low", "-medium", "-high"] {
+        if model.ends_with(effort) { out.push(model[0..model.len() - effort.len()].clone()); break }
+    }
+    out
+}
+
+priv fn from_litellm(d: [u8], id: str) -> Option<Price> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(d)
+    let .Some(e) = doc.opt_field(id)? else { return .None }
+    if e.opt_str("alias_of")? is .Some(same) && doc.opt_field(same)? is .Some(target) { e = target }
+    let .Some(base) = litellm_rates(e, "")? else { return .None }
+    for k in [100u64, 200, 272] {
+        if litellm_rates(e, "_above_${k}k_tokens")? is .Some(long) {
+            return .Some(Price { base, threshold: k * 1000, long })
+        }
+    }
+    .Some(Price { base })
+}
+
+priv fn litellm_rates(e: std.json.Cursor, suffix: str) -> Option<Rates> fails { std.json.Bad } {
+    let .Some(input) = e.opt_f64("input_cost_per_token$suffix")? else { return .None }
+    let .Some(output) = e.opt_f64("output_cost_per_token$suffix")? else { return .None }
+    let write = e.opt_f64("cache_creation_input_token_cost$suffix")? ?? input * 1.25
+    let hour = if suffix.is_empty() { e.opt_f64("cache_creation_input_token_cost_above_1hr")? } else { e.opt_f64("cache_creation_input_token_cost_above_1hr$suffix")? }
+    .Some(Rates { input, output, write_5m: write, write_1h: hour ?? write * 1.6, read: e.opt_f64("cache_read_input_token_cost$suffix")? ?? input * 0.1 })
+}
+
+priv fn from_models_dev(d: [u8], provider: str, id: str) -> Option<Price> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(d)
+    let .Some(p) = doc.opt_field(provider)? else { return .None }
+    let .Some(models) = p.opt_field("models")? else { return .None }
+    let .Some(m) = models.opt_field(id)? else { return .None }
+    let .Some(c) = m.opt_field("cost")? else { return .None }
+    let input = c.f64_or("input", 0.0)? / 1_000_000.0
+    let write = if c.opt_f64("cache_write")? is .Some(w) { w / 1_000_000.0 } else { input * 1.25 }
+    .Some(Price { base: Rates {
+        input,
+        output: c.f64_or("output", 0.0)? / 1_000_000.0,
+        write_5m: write,
+        write_1h: write * 1.6,
+        read: if c.opt_f64("cache_read")? is .Some(r) { r / 1_000_000.0 } else { input * 0.1 },
+    } })
+}
+
+const TEST_LITELLM: str = "{\"claude-y\":{\"alias_of\":\"claude-x\"},\"claude-x\":{\"input_cost_per_token\":4e-06,\"output_cost_per_token\":2e-05,\"cache_creation_input_token_cost\":5e-06,\"cache_creation_input_token_cost_above_1hr\":8e-06,\"cache_read_input_token_cost\":2e-07,\"input_cost_per_token_above_100k_tokens\":2e-05,\"output_cost_per_token_above_100k_tokens\":1e-04,\"provider_specific_entry\":{\"fast\":2}}}"
+const TEST_MODELS_DEV: str = "{\"opencode\":{\"models\":{\"bunny-free\":{\"cost\":{\"input\":0,\"output\":0,\"cache_read\":0}}}},\"google\":{\"models\":{\"gemini-9\":{\"cost\":{\"input\":1,\"output\":2,\"cache_read\":0.5}}}}}"
+
+test "a free listing is a price of zero, not a missing one" {
+    let .Some(p) = resolve("opencode/opencode/bunny-free", TEST_LITELLM, TEST_MODELS_DEV)? else { assert false; return }
+    assert p.cost(ccusage2.index.Tokens { input: 1_000_000, output: 5 }, 0) == 0.0
+}
+
+test "looks models up by id, effort and fast mode" {
+    let .Some(p) = resolve("claude/anthropic/claude-x", TEST_LITELLM, TEST_MODELS_DEV)? else { assert false; return }
+    assert p.base.write_1h == 0.000008
+    let t = ccusage2.index.Tokens { output: 1_000_000 }
+    assert p.cost(t, 0) == 20.0
+    assert p.cost(t, 100_000) == 100.0
+    assert resolve("claude/anthropic/claude-y", TEST_LITELLM, TEST_MODELS_DEV)? is .Some(same) && same.base == p.base
+    let .Some(fast) = resolve("claude/anthropic/claude-x-fast", TEST_LITELLM, TEST_MODELS_DEV)? else { assert false; return }
+    assert fast.base.input == p.base.input * 2.0
+    assert resolve("antigravity/google/gemini-9-high", TEST_LITELLM, TEST_MODELS_DEV)?.is_some()
+    assert resolve("claude/anthropic/mystery", TEST_LITELLM, TEST_MODELS_DEV)?.is_none()
+}

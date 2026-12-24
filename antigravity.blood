@@ -1,0 +1,156 @@
+/// Antigravity keeps one SQLite file per conversation, with protobuf usage in `gen_metadata`.
+namespace ccusage2.antigravity
+
+/// The last varint and the first bytes value of each field number asked for.
+priv fn varint(d: [u8], field: u64) -> u64 {
+    let out: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let tag = read_varint(d, mut at)
+        if tag % 8 == 0 {
+            let v = read_varint(d, mut at)
+            if tag / 8 == field { out = v }
+        } else if !skip(d, tag % 8, mut at) { break }
+    }
+    out
+}
+
+priv fn message(d: [u8], field: u64) -> [u8] from { d } {
+    let at: u64 = 0
+    while at < d.len() {
+        let tag = read_varint(d, mut at)
+        if tag % 8 == 2 && tag / 8 == field {
+            let len = read_varint(d, mut at)
+            if len <= d.len() - at { return d[at..at + len] }
+            break
+        }
+        if !skip(d, tag % 8, mut at) { break }
+    }
+    d[0..0]
+}
+
+@overflow(wrap)
+priv fn read_varint(d: [u8], mut at: u64) -> u64 {
+    let v: u64 = 0
+    let shift: u64 = 0
+    while at < d.len() && shift < 64 {
+        let b = d[at].to_u64()
+        at += 1
+        v |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    v
+}
+
+/// Steps over a value; false at damage or the end.
+priv fn skip(d: [u8], wire: u64, mut at: u64) -> bool {
+    let len: u64 = match wire {
+        0 => { let _ = read_varint(d, mut at); 0 }
+        1 => 8,
+        2 => read_varint(d, mut at),
+        5 => 4,
+        _ => return false,
+    }
+    if len > d.len() - at { return false }
+    at += len
+    true
+}
+
+priv fn blob(rows: bsqlite.RowSet, row: u64) -> Vec<u8> {
+    let .Some(v) = rows.cell(row, 0) else { return [] }
+    match v { .Blob(b) => b.clone(), _ => [] }
+}
+
+pub fn scan(dir: str, fd: std.os.Fd, mut run: ccusage2.ingest.Run) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return }
+    for e in std.sys.Fs.list(dir)? {
+        if !e.name.ends_with(".db") { continue }
+        let path = "$dir/${e.name}"
+        let modified = std.sys.Fs.stat(path)?.modified.ns
+        let wal = "$path-wal"
+        if std.sys.Fs.exists(wal)? { modified = std.num.max(modified, std.sys.Fs.stat(wal)?.modified.ns) }
+        let key = ccusage2.transcript.hash(path)
+        let before = run.state.files.lookup(key) ?? ccusage2.state.Progress { offset: 0, modified: 0 }
+        if before.modified == modified { continue }
+        run.begin()?
+        read(path, fd, mut run) catch {
+            std.sys.IoError { path: failed, kind } => fail std.sys.io(kind, failed),
+            e => { run.problems.push("$path: $e"); continue }
+        }
+        run.state.files.insert(key, ccusage2.state.Progress { offset: 0, modified })
+    }
+}
+
+priv fn read(path: str, fd: std.os.Fd, mut run: ccusage2.ingest.Run) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let started = db.query("SELECT data FROM trajectory_metadata_blob LIMIT 1")?
+    let trajectory = blob(started, 0)
+    let started_ms = millis(message(trajectory, 2))
+    let rows = db.query("SELECT data FROM gen_metadata ORDER BY idx")?
+    let model = "unknown"
+    for i in 0..rows.len() {
+        let data = blob(rows, i)
+        if parse(data, started_ms, "$path#$i", mut model) is .Some(u) { run.record(fd, u)? }
+    }
+}
+
+priv fn millis(timestamp: [u8]) -> i64 {
+    (varint(timestamp, 1) * 1000 + varint(timestamp, 2) / 1_000_000).to_i64()
+}
+
+/// Antigravity's internal numbers for the models it has named only in its own app.
+priv fn by_number(n: u64) -> Option<str> {
+    match n {
+        1318 => .Some("gemini-3.8-flash-high"),
+        1319 => .Some("gemini-3.8-flash-medium"),
+        1320 => .Some("gemini-3.8-flash-low"),
+        1298 => .Some("gemini-3.7-flash-high"),
+        1299 => .Some("gemini-3.7-flash-medium"),
+        1300 => .Some("gemini-3.7-flash-low"),
+        1071 => .Some("gemini-3.6-flash-high"),
+        1072 => .Some("gemini-3.6-flash-medium"),
+        1073 => .Some("gemini-3.6-flash-low"),
+        1402 => .Some("claude-opus-5-5"),
+        1026 => .Some("claude-opus-4-6"),
+        1035 => .Some("claude-sonnet-4-6"),
+        _ => .None,
+    }
+}
+
+pub fn parse(data: [u8], started_ms: i64, place: str, mut model: str) -> Option<ccusage2.ingest.Usage> {
+    let chat = message(data, 1)
+    let usage = message(chat, 4)
+    let name = message(chat, 19)
+    if name.len() == 0 { name = message(chat, 21) }
+    if name.len() > 0 { model = std.text.from_utf8_lossy(name) }
+    if usage.len() == 0 { return .None }
+    // The logged name of a new model can be a code name, so its number wins.
+    if by_number(varint(usage, 1)) is .Some(known) { model = known }
+    let own_ms = millis(message(message(chat, 9), 4))
+    let id = message(usage, 11)
+    let key = if id.len() > 0 { ccusage2.transcript.hash(id) } else { ccusage2.transcript.hash(place) }
+    .Some(ccusage2.ingest.Usage {
+        key: ccusage2.transcript.join(ccusage2.transcript.hash(b"antigravity"), key),
+        at_ms: if own_ms > 0 { own_ms } else { started_ms },
+        model: "antigravity/google/$model",
+        tokens: ccusage2.index.Tokens {
+            input: varint(usage, 2),
+            output: std.num.max(varint(usage, 3), varint(usage, 9) + varint(usage, 10)),
+            write_5m: varint(usage, 4),
+            read: varint(usage, 5),
+        },
+    })
+}
+
+test "decodes nested usage and survives damage" {
+    // chat{ usage{input=5, output=300, read=7, id="r"} time{ at{seconds=10} } name="gemini-4-neon" }
+    let data: Vec<u8> = b"\x0a\x22\x22\x0a\x10\x05\x18\xac\x02\x28\x07\x5a\x01r\x4a\x04\x22\x02\x08\x0a\x9a\x01\x0dgemini-4-neon"
+    let model = "unknown"
+    let .Some(u) = parse(data, 0, "p", mut model) else { assert false; return }
+    assert u.model == "antigravity/google/gemini-4-neon"
+    assert u.at_ms == 10_000
+    assert u.tokens == ccusage2.index.Tokens { input: 5, output: 300, read: 7 }
+    assert parse(data.view_of()[0..9], 0, "p", mut model).is_none()
+}

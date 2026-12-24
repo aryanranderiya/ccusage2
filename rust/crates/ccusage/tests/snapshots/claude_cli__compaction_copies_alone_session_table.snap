@@ -1,5 +1,0 @@
----
-source: crates/ccusage/tests/claude_cli.rs
-expression: table
----
-
