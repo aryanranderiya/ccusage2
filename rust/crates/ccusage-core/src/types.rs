@@ -52,6 +52,10 @@ impl CacheCreationRaw {
         }
     }
 
+    pub fn five_minute_tokens(self) -> u64 {
+        self.ephemeral_5m_input_tokens
+    }
+
     pub fn one_hour_tokens(self) -> u64 {
         self.ephemeral_1h_input_tokens
     }

@@ -6,8 +6,6 @@ use std::{
     time::Duration,
 };
 
-use ccusage_cli::environment::Environment;
-
 mod tls;
 
 const PRICING_FETCH_TIMEOUT_SECONDS: u64 = 10;
@@ -16,7 +14,7 @@ const CACHE_ETAG_MAX_BYTES: u64 = 4096;
 const CACHE_FILE_MAX_BYTES: u64 = PRICING_FETCH_MAX_BYTES + CACHE_ETAG_MAX_BYTES + 1;
 
 pub(crate) fn fetch_json(url: &str, load: &mut dyn FnMut(&str) -> bool) -> io::Result<()> {
-    let cache_dir = default_cache_dir();
+    let cache_dir = ccusage_core::cli::home::cache_dir().map(|dir| dir.join("http-cache"));
     fetch_json_with_cache_dir(url, cache_dir.as_deref(), load)
 }
 
@@ -33,25 +31,6 @@ pub(crate) fn post_json(url: &str, body: &str, timeout: Duration) -> io::Result<
     } else {
         Err(io::Error::other(format!("HTTP {status}")))
     }
-}
-
-fn default_cache_dir() -> Option<PathBuf> {
-    cache_dir_under(
-        Environment::current()
-            .var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from),
-        ccusage_core::cli::home::home_dir(),
-    )
-}
-
-fn cache_dir_under(xdg_cache_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
-    xdg_cache_home
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            home.filter(|path| path.is_absolute())
-                .map(|home| home.join(".cache"))
-        })
-        .map(|base| base.join("ccusage").join("http-cache"))
 }
 
 fn fetch_json_with_cache_dir(
@@ -255,8 +234,8 @@ fn cache_file_stem(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        CacheEntry, PRICING_FETCH_MAX_BYTES, PRICING_FETCH_TIMEOUT_SECONDS, cache_dir_under,
-        cache_file_stem, fetch_json_with_cache_dir_with_agent, read_bounded_body,
+        CacheEntry, PRICING_FETCH_MAX_BYTES, PRICING_FETCH_TIMEOUT_SECONDS, cache_file_stem,
+        fetch_json_with_cache_dir_with_agent, read_bounded_body,
     };
     use ccusage_cli::environment::Environment;
     use ccusage_test_support::{Fixture, read_fixture_dir};
@@ -850,18 +829,5 @@ mod tests {
             cache_file_stem(&format!("https://example.com/{}/a.json", "x".repeat(200))),
             cache_file_stem(&format!("https://example.com/{}/b.json", "x".repeat(200))),
         );
-    }
-
-    #[test]
-    fn cache_dir_prefers_xdg_then_home() {
-        assert_eq!(
-            cache_dir_under(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u"))),
-            Some(PathBuf::from("/xdg/ccusage/http-cache")),
-        );
-        assert_eq!(
-            cache_dir_under(None, Some(PathBuf::from("/home/u"))),
-            Some(PathBuf::from("/home/u/.cache/ccusage/http-cache")),
-        );
-        assert_eq!(cache_dir_under(Some(PathBuf::from("relative")), None), None);
     }
 }

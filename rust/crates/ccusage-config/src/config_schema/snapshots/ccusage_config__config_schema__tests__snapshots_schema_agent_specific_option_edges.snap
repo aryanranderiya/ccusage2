@@ -1759,6 +1759,7 @@ expression: "json!({\n    \"rootRef\": schema[\"$ref\"], \"rootProperties\":\n  
     "defaults",
     "droid",
     "dsh",
+    "fx",
     "gemini",
     "goose",
     "grok",
@@ -1768,6 +1769,7 @@ expression: "json!({\n    \"rootRef\": schema[\"$ref\"], \"rootProperties\":\n  
     "openclaw",
     "opencode",
     "pi",
+    "prime",
     "qwen",
     "zcode"
   ],

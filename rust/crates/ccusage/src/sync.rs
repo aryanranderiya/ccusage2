@@ -205,7 +205,12 @@ pub(crate) fn run_sync(args: SyncArgs) -> Result<()> {
 
     // 4. Load every machine's snapshot and coalesce.
     let mut snapshots = vec![snapshot];
-    for entry in fs::read_dir(&data_dir)?.flatten() {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the sync repository's snapshots are not agent logs"
+    )]
+    let published = fs::read_dir(&data_dir)?;
+    for entry in published.flatten() {
         let path = entry.path();
         if path == own_file || path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;

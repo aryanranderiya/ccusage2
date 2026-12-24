@@ -220,9 +220,9 @@ exit: 0
     },
     {
       "agent": "all",
-      "cacheCreationTokens": 5850,
-      "cacheReadTokens": 91400,
-      "inputTokens": 31942,
+      "cacheCreationTokens": 5890,
+      "cacheReadTokens": 92200,
+      "inputTokens": 33942,
       "metadata": {
         "agents": [
           "amp",
@@ -234,6 +234,7 @@ exit: 0
           "copilot",
           "droid",
           "dsh",
+          "fx",
           "gemini",
           "goose",
           "grok",
@@ -243,6 +244,7 @@ exit: 0
           "openclaw",
           "opencode",
           "pi",
+          "prime",
           "qwen",
           "zcode"
         ]
@@ -284,6 +286,14 @@ exit: 0
           "modelName": "claude-opus-4-20250514",
           "outputTokens": 1100,
           "storedCost": 0.25
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.25,
+          "inputTokens": 1000,
+          "modelName": "[fx] zai/glm-5.2",
+          "outputTokens": 200
         },
         {
           "cacheCreationTokens": 0,
@@ -361,6 +371,14 @@ exit: 0
           "outputTokens": 610
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003945,
+          "inputTokens": 1000,
+          "modelName": "[prime] claude-sonnet-4-20250514",
+          "outputTokens": 50
+        },
+        {
           "cacheCreationTokens": 0,
           "cacheReadTokens": 400,
           "cost": 0.0037,
@@ -427,9 +445,11 @@ exit: 0
       ],
       "modelsUsed": [
         "GLM-5.3",
+        "[fx] zai/glm-5.2",
         "[openclaw] claude-sonnet-4-20250514",
         "[pi] claude-opus-4-20250514",
         "[pi] claude-sonnet-4-20250514",
+        "[prime] claude-sonnet-4-20250514",
         "anthropic/claude-sonnet-4.5",
         "claude-haiku-4-5-20251001",
         "claude-opus-4-20250514",
@@ -446,10 +466,10 @@ exit: 0
         "qwen3-coder-plus",
         "unknown"
       ],
-      "outputTokens": 7549,
+      "outputTokens": 7799,
       "period": "2025-12-30",
-      "totalCost": 5.43153255,
-      "totalTokens": 137171
+      "totalCost": 5.68547755,
+      "totalTokens": 140261
     },
     {
       "agent": "all",
@@ -682,9 +702,9 @@ exit: 0
     },
     {
       "agent": "all",
-      "cacheCreationTokens": 8841,
-      "cacheReadTokens": 655814,
-      "inputTokens": 1052358,
+      "cacheCreationTokens": 8921,
+      "cacheReadTokens": 657414,
+      "inputTokens": 1054158,
       "metadata": {
         "agents": [
           "amp",
@@ -696,6 +716,7 @@ exit: 0
           "copilot",
           "droid",
           "dsh",
+          "fx",
           "gemini",
           "goose",
           "grok",
@@ -705,6 +726,7 @@ exit: 0
           "openclaw",
           "opencode",
           "pi",
+          "prime",
           "qwen",
           "zcode"
         ]
@@ -971,6 +993,14 @@ exit: 0
           "outputTokens": 130
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003195,
+          "inputTokens": 500,
+          "modelName": "[fx] claude-sonnet-4-20250514",
+          "outputTokens": 100
+        },
+        {
           "cacheCreationTokens": 50,
           "cacheReadTokens": 700,
           "cost": 0.0030600000000000002,
@@ -1010,6 +1040,14 @@ exit: 0
           "inputTokens": 600,
           "modelName": "gpt-5.2-codex",
           "outputTokens": 64
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
         },
         {
           "cacheCreationTokens": 0,
@@ -1170,6 +1208,15 @@ exit: 0
           "outputTokens": 0
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[fx] fx-mystery-1",
+          "outputTokens": 70
+        },
+        {
           "cacheCreationTokens": 0,
           "cacheReadTokens": 500,
           "cost": 0.0,
@@ -1258,6 +1305,15 @@ exit: 0
           "outputTokens": 70
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        },
+        {
           "cacheCreationTokens": 0,
           "cacheReadTokens": 0,
           "cost": 0.0,
@@ -1278,6 +1334,8 @@ exit: 0
       "modelsUsed": [
         "GLM-5.3",
         "GLM-5.3-Flash",
+        "[fx] claude-sonnet-4-20250514",
+        "[fx] fx-mystery-1",
         "[openclaw] claude-haiku-4-5-20251001",
         "[openclaw] claude-sonnet-4-20250514",
         "[openclaw] gpt-5",
@@ -1287,6 +1345,8 @@ exit: 0
         "[pi] claude-sonnet-4-20250514",
         "[pi] gpt-5",
         "[pi] pi-mystery-1",
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1",
         "amp-mystery-1",
         "anthropic/claude-sonnet-4",
         "anthropic/claude-sonnet-4.5",
@@ -1338,10 +1398,10 @@ exit: 0
         "unknown",
         "zcode-mystery-1"
       ],
-      "outputTokens": 29163,
+      "outputTokens": 29433,
       "period": "2026-01-01",
-      "totalCost": 15.002153165,
-      "totalTokens": 1751943
+      "totalCost": 15.006798165,
+      "totalTokens": 1755693
     },
     {
       "agent": "all",
@@ -1778,18 +1838,20 @@ exit: 0
     }
   ],
   "totals": {
-    "cacheCreationTokens": 17765,
-    "cacheReadTokens": 1308300,
-    "inputTokens": 1261327,
-    "outputTokens": 54314,
-    "totalCost": 28.000890625,
-    "totalTokens": 2651180,
+    "cacheCreationTokens": 17885,
+    "cacheReadTokens": 1310700,
+    "inputTokens": 1265127,
+    "outputTokens": 54834,
+    "totalCost": 28.259480625,
+    "totalTokens": 2658020,
     "unpricedModels": [
       "GLM-5.3",
+      "[fx] fx-mystery-1",
       "[openclaw] openclaw-mystery-1",
       "[openclaw] unknown",
       "[pi] pi-mystery-1",
       "[pi] pi-mystery-2",
+      "[prime] prime-mystery-1",
       "amp-mystery-1",
       "antigravity-model-77",
       "antigravity-mystery-1",

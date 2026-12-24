@@ -5,6 +5,7 @@ use ccusage_adapter_common::{
 };
 use ccusage_core::{Diagnostics, SkipKind};
 use std::{
+    borrow::Cow,
     ops::ControlFlow,
     path::Path,
     sync::{Arc, LazyLock},
@@ -24,7 +25,9 @@ use crate::{
 };
 
 use super::{
-    ClaudeEntry, DisplayModels, ParsedUsage, parse_usage_line,
+    ClaudeEntry, DisplayModels, ParsedUsage,
+    parse_cache::{CachedUsage, RestoredUsage, Slot},
+    parse_usage_line,
     record::{ClaudeUsageRecord, is_valid_usage_record},
     response_chain::ResponseChains,
 };
@@ -105,14 +108,43 @@ pub(super) fn read_daily_usage_file_with_diagnostics(
     diagnostics: &Diagnostics,
 ) -> Vec<ClaudeEntry> {
     let mut models = DisplayModels::default();
-    read_usage_file(
+    let (session, _) = crate::extract_session_parts(path, projects_root);
+    let slot = Slot::of(path, projects_root, &session);
+    if let Some(cached) = slot.as_ref().and_then(Slot::load) {
+        let project: Arc<str> = Arc::from(extract_project(path, projects_root));
+        let mut file_pricing = FilePricing::new(pricing);
+        return cached
+            .into_iter()
+            .map(|cached| {
+                file_pricing
+                    .restore(cached, &project, tz)
+                    .into_daily(&mut models)
+            })
+            .collect();
+    }
+    let read_diagnostics = diagnostics.isolated();
+    let mut parses = Vec::new();
+    let entries = read_usage_file(
         path,
         projects_root,
         tz,
         pricing,
-        diagnostics,
-        |parsed, _| parsed.into_daily(&mut models),
-    )
+        &read_diagnostics,
+        |parsed, _| {
+            if slot.is_some() {
+                parses.push(CachedUsage::of(&parsed));
+            }
+            parsed.into_daily(&mut models)
+        },
+    );
+    // A transcript with skipped records is read every time, to report them every time.
+    if let Some(slot) = slot
+        && read_diagnostics.is_empty()
+    {
+        slot.store(&parses);
+    }
+    diagnostics.merge(&read_diagnostics);
+    entries
 }
 
 struct FilePricing<'a> {
@@ -120,7 +152,50 @@ struct FilePricing<'a> {
     models: smallvec::SmallVec<[(Box<str>, Option<PricingHandle>); 1]>,
 }
 
-impl FilePricing<'_> {
+impl<'a> FilePricing<'a> {
+    fn new(table: PriceTable<'a>) -> Self {
+        Self {
+            table,
+            models: smallvec::SmallVec::new(),
+        }
+    }
+
+    fn restore(
+        &mut self,
+        cached: RestoredUsage,
+        project: &Arc<str>,
+        tz: &JiffTimeZone,
+    ) -> ParsedUsage<'static> {
+        let timestamp = cached.key.timestamp;
+        let (cost, missing_pricing_model, estimated_pricing) = self.price(
+            cached.raw_model.as_deref(),
+            cached.usage,
+            cached.cost_usd,
+            timestamp,
+        );
+        ParsedUsage {
+            key: cached.key,
+            is_sidechain: cached.is_sidechain,
+            date: date_at(timestamp, tz),
+            project: Arc::clone(project),
+            usage: cached.usage,
+            cost,
+            missing_pricing_model,
+            estimated_pricing,
+            stored_cost: self.stored_cost(cached.cost_usd),
+            raw_model: cached.raw_model,
+            timestamp_text: Cow::Borrowed(""),
+            version: None,
+            recorded_session_id: None,
+            cost_usd: cached.cost_usd,
+            is_api_error_message: None,
+        }
+    }
+
+    fn stored_cost(&self, cost_usd: Option<f64>) -> Option<f64> {
+        cost_usd.filter(|_| matches!(self.table, PriceTable::Auto(_)))
+    }
+
     fn price(
         &mut self,
         model: Option<&str>,
@@ -165,10 +240,7 @@ pub(crate) fn read_usage_file<E>(
     mut build: impl FnMut(ParsedUsage<'_>, &[u8]) -> E,
 ) -> Vec<E> {
     let project: Arc<str> = Arc::from(extract_project(path, projects_root));
-    let mut file_pricing = FilePricing {
-        table: pricing,
-        models: smallvec::SmallVec::new(),
-    };
+    let mut file_pricing = FilePricing::new(pricing);
     read_dedup_records(
         path,
         projects_root,
@@ -196,9 +268,7 @@ pub(crate) fn read_usage_file<E>(
                 cost,
                 missing_pricing_model,
                 estimated_pricing,
-                stored_cost: data
-                    .cost_usd
-                    .filter(|_| matches!(pricing, PriceTable::Auto(_))),
+                stored_cost: file_pricing.stored_cost(data.cost_usd),
                 raw_model,
                 timestamp_text: data.timestamp,
                 version: data.version,

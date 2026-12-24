@@ -58,7 +58,7 @@ exit: 0
 │            │ - ZCode              │ - GLM-5.2                 │        250 │        75 │       $0.00 │
 │            │                      │ - opus-4                  │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
-│ 2025-12-30 │ All                  │                           │     55,826 │    10,170 │       $5.69 │
+│ 2025-12-30 │ All                  │                           │     57,826 │    10,420 │       $5.94 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Amp                │ - sonnet-4                │      1,000 │       200 │       $0.01 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
@@ -87,6 +87,8 @@ exit: 0
 │            │ - DeepSeek Harness   │ - deepseek-v4-pro         │      1,380 │       360 │       $0.00 │
 │            │                      │ - sonnet-4.5              │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - fx                 │ - [fx] zai/glm-5.2        │      1,000 │       200 │       $0.25 │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Gemini CLI         │ - gemini-2.5-flash        │      2,334 │       445 │       $0.00 │
 │            │                      │ - gemini-2.5-pro          │            │           │             │
 │            │                      │ - unknown                 │            │           │             │
@@ -114,6 +116,8 @@ exit: 0
 │            │ - pi-agent           │ - [pi] claude-opus-4      │      2,070 │       450 │       $1.17 │
 │            │                      │ - [pi] claude-sonnet-4    │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - Prime Agent        │ - [prime] claude-sonnet-4 │      1,000 │        50 │       $0.00 │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Qwen               │ - qwen-mystery-1          │      1,800 │       612 │       $0.01 │
 │            │                      │ - qwen3-coder-plus        │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
@@ -121,7 +125,7 @@ exit: 0
 │            │                      │ - GLM-5.3                 │            │           │             │
 │            │                      │ - sonnet-4                │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
-│ 2025-12-31 │ All                  │                           │     65,234 │    18,184 │      $11.65 │
+│ 2025-12-31 │ All                  │                           │     66,434 │    18,334 │      $11.65 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Amp                │ - gpt-5                   │      2,300 │       700 │       $0.01 │
 │            │                      │ - haiku-4-5               │            │           │             │
@@ -159,6 +163,8 @@ exit: 0
 │            │ - DeepSeek Harness   │ - deepseek-v4-pro         │      5,850 │     1,443 │       $0.00 │
 │            │                      │ - dsh-mystery-1           │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - fx                 │ - [fx] claude-sonnet-4    │        500 │       100 │       $0.00 │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Gemini CLI         │ - gemini-2.5-pro          │      2,393 │       670 │       $0.01 │
 │            │                      │ - gemini-3-flash-preview  │            │           │             │
 │            │                      │ - gemini-mystery-1        │            │           │             │
@@ -195,6 +201,8 @@ exit: 0
 │            │ - pi-agent           │ - [pi] claude-haiku-4-5   │      2,550 │       956 │       $4.02 │
 │            │                      │ - [pi] claude-sonnet-4    │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - Prime Agent        │ - [prime] gpt-5           │        700 │        50 │       $0.00 │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Qwen               │ - qwen-2.5-72b-instruct   │      1,950 │       665 │       $0.01 │
 │            │                      │ - qwen-3-30b              │            │           │             │
 │            │                      │ - qwen-mystery-1          │            │           │             │
@@ -205,7 +213,7 @@ exit: 0
 │            │                      │ - GLM-5.3-Flash           │            │           │             │
 │            │                      │ - sonnet-4                │            │           │             │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
-│ 2026-01-01 │ All                  │                           │  1,004,815 │    14,793 │       $3.59 │
+│ 2026-01-01 │ All                  │                           │  1,005,415 │    14,913 │       $3.59 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Amp                │ - amp-mystery-1           │        900 │       170 │       $0.00 │
 │            │                      │ - gpt-5                   │            │           │             │
@@ -249,6 +257,8 @@ exit: 0
 │            │ - DeepSeek Harness   │ - deepseek-flash          │     19,490 │       940 │       $0.01 │
 │            │                      │ - sonnet-4.5              │            │           │             │
 │            │                      │ - unknown                 │            │           │             │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - fx                 │ - [fx] fx-mystery-1       │        300 │        70 │       $0.00 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Gemini CLI         │ - gemini-2.5-flash        │    300,562 │     1,135 │       $0.80 │
 │            │                      │ - gemini-2.5-pro          │            │           │             │
@@ -297,6 +307,8 @@ exit: 0
 │            │                      │ - [pi] claude-sonnet-4    │            │           │             │
 │            │                      │ - [pi] gpt-5              │            │           │             │
 │            │                      │ - [pi] pi-mystery-1       │            │           │             │
+├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
+│            │ - Prime Agent        │ - [prime] prime-mystery-1 │        300 │        50 │       $0.00 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Qwen               │ - qwen3-coder-plus        │    200,681 │     2,163 │       $0.23 │
 │            │                      │ - sonnet-4                │            │           │             │
@@ -390,15 +402,17 @@ exit: 0
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
 │            │ - Kimi               │ - kimi-for-coding         │      1,000 │       500 │       $0.00 │
 ├────────────┼──────────────────────┼───────────────────────────┼────────────┼───────────┼─────────────┤
-│ Total      │                      │                           │  1,261,327 │    54,314 │      $28.00 │
+│ Total      │                      │                           │  1,265,127 │    54,834 │      $28.26 │
 └────────────┴──────────────────────┴───────────────────────────┴────────────┴───────────┴─────────────┘
 
 --- stderr ---
 WARN  Missing embedded pricing for GLM-5.3; cost excludes this model. Run without --offline or update ccusage after pricing is added.
+WARN  Missing embedded pricing for [fx] fx-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for [openclaw] openclaw-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for [openclaw] unknown; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for [pi] pi-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for [pi] pi-mystery-2; cost excludes this model. Run without --offline or update ccusage after pricing is added.
+WARN  Missing embedded pricing for [prime] prime-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for amp-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for antigravity-model-77; cost excludes this model. Run without --offline or update ccusage after pricing is added.
 WARN  Missing embedded pricing for antigravity-mystery-1; cost excludes this model. Run without --offline or update ccusage after pricing is added.

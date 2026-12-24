@@ -325,6 +325,13 @@ impl Diagnostics {
         state.skipped_stale |= other.skipped_stale;
     }
 
+    pub fn is_empty(&self) -> bool {
+        let state = self.state();
+        state.notes.is_empty()
+            && !state.skipped_stale
+            && state.tallies.iter().all(|tally| tally.skips() == 0)
+    }
+
     /// Records that the source skipped a log last changed before the report window.
     pub fn skip_stale(&self) {
         self.state().skipped_stale = true;

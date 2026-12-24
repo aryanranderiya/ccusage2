@@ -17,6 +17,7 @@ use super::{
 };
 
 mod accumulate;
+mod parse_cache;
 mod read;
 mod record;
 mod response_chain;
@@ -78,11 +79,19 @@ pub(super) fn load_daily_entries(
         pruned = since_files.pruned;
         since_files.kept
     } else {
-        read_discovered_paths(
+        let files = read_discovered_paths(
             shared.single_thread,
             |visit| visit_usage_files(&paths, project_filter, visit, diagnostics),
             read,
-        )
+        );
+        if project_filter.is_none() {
+            parse_cache::prune(
+                &projects_roots,
+                files.iter().map(|(file, _)| file.as_path()),
+                diagnostics,
+            );
+        }
+        files
     };
     Ok(finish_daily_files(shared, loaded_files, || {
         pruned

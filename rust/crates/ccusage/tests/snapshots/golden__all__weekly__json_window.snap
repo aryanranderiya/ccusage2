@@ -6,16 +6,18 @@ exit: 0
 --- stdout ---
 {
   "totals": {
-    "cacheCreationTokens": 9001,
-    "cacheReadTokens": 668794,
-    "inputTokens": 1070549,
-    "outputTokens": 33097,
-    "totalCost": 15.246333500000002,
-    "totalTokens": 1787423,
+    "cacheCreationTokens": 9081,
+    "cacheReadTokens": 670394,
+    "inputTokens": 1072349,
+    "outputTokens": 33367,
+    "totalCost": 15.250978500000002,
+    "totalTokens": 1791173,
     "unpricedModels": [
       "GLM-5.3",
+      "[fx] fx-mystery-1",
       "[openclaw] openclaw-mystery-1",
       "[pi] pi-mystery-1",
+      "[prime] prime-mystery-1",
       "amp-mystery-1",
       "antigravity-mystery-1",
       "claude-sonnet-4-20250514",
@@ -42,9 +44,9 @@ exit: 0
   "weekly": [
     {
       "agent": "all",
-      "cacheCreationTokens": 9001,
-      "cacheReadTokens": 668794,
-      "inputTokens": 1070549,
+      "cacheCreationTokens": 9081,
+      "cacheReadTokens": 670394,
+      "inputTokens": 1072349,
       "metadata": {
         "agents": [
           "amp",
@@ -56,6 +58,7 @@ exit: 0
           "copilot",
           "droid",
           "dsh",
+          "fx",
           "gemini",
           "goose",
           "grok",
@@ -65,6 +68,7 @@ exit: 0
           "openclaw",
           "opencode",
           "pi",
+          "prime",
           "qwen",
           "zcode"
         ]
@@ -356,6 +360,14 @@ exit: 0
           "outputTokens": 695
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003195,
+          "inputTokens": 500,
+          "modelName": "[fx] claude-sonnet-4-20250514",
+          "outputTokens": 100
+        },
+        {
           "cacheCreationTokens": 50,
           "cacheReadTokens": 700,
           "cost": 0.0030600000000000002,
@@ -395,6 +407,14 @@ exit: 0
           "inputTokens": 600,
           "modelName": "gpt-5.2-codex",
           "outputTokens": 64
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
         },
         {
           "cacheCreationTokens": 0,
@@ -573,6 +593,15 @@ exit: 0
           "outputTokens": 700
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[fx] fx-mystery-1",
+          "outputTokens": 70
+        },
+        {
           "cacheCreationTokens": 0,
           "cacheReadTokens": 500,
           "cost": 0.0,
@@ -661,6 +690,15 @@ exit: 0
           "outputTokens": 70
         },
         {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        },
+        {
           "cacheCreationTokens": 0,
           "cacheReadTokens": 0,
           "cost": 0.0,
@@ -681,6 +719,8 @@ exit: 0
       "modelsUsed": [
         "GLM-5.3",
         "GLM-5.3-Flash",
+        "[fx] claude-sonnet-4-20250514",
+        "[fx] fx-mystery-1",
         "[openclaw] claude-haiku-4-5-20251001",
         "[openclaw] claude-sonnet-4-20250514",
         "[openclaw] gpt-5",
@@ -690,6 +730,8 @@ exit: 0
         "[pi] claude-sonnet-4-20250514",
         "[pi] gpt-5",
         "[pi] pi-mystery-1",
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1",
         "amp-mystery-1",
         "anthropic/claude-sonnet-4",
         "anthropic/claude-sonnet-4.5",
@@ -744,10 +786,10 @@ exit: 0
         "unknown",
         "zcode-mystery-1"
       ],
-      "outputTokens": 33097,
+      "outputTokens": 33367,
       "period": "2025-12-29",
-      "totalCost": 15.246333500000002,
-      "totalTokens": 1787423
+      "totalCost": 15.250978500000002,
+      "totalTokens": 1791173
     }
   ]
 }

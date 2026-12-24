@@ -93,7 +93,7 @@ fn day_total_tokens(day: &SummaryDay) -> u64 {
 }
 
 fn day_all_tokens(days: &[SummaryDay]) -> u64 {
-    days.iter().map(|day| day_total_tokens(day)).sum()
+    days.iter().map(day_total_tokens).sum()
 }
 
 type SummaryLine = Option<Vec<SummaryCell>>;
@@ -419,7 +419,7 @@ pub(crate) fn print_summary_view(
     for line in lines {
         match line {
             Some(cells) => {
-                let rendered: String = cells.iter().map(|cell| paint(cell)).collect();
+                let rendered: String = cells.iter().map(paint).collect();
                 ccusage_core::outln!("{rendered}")?;
             }
             None => ccusage_core::outln!()?,
@@ -474,15 +474,13 @@ mod tests {
 
     fn plain_lines(days: &[SummaryDay], width: usize) -> Vec<String> {
         let rows = summary_body_lines(days, width);
-        let lines = rows
-            .iter()
+        rows.iter()
             .map(|row| {
                 row.as_ref()
                     .map(|cells| cells.iter().map(|c| c.text.clone()).collect::<String>())
                     .unwrap_or_default()
             })
-            .collect::<Vec<_>>();
-        lines
+            .collect()
     }
 
     fn sample_days() -> Vec<SummaryDay> {
@@ -569,13 +567,7 @@ mod tests {
                 .map(|line| line.chars().count())
                 .filter(|len| *len != width)
                 .collect();
-            assert!(
-                bad.is_empty(),
-                "width {width}: lines off grid by {:?}",
-                bad.iter()
-                    .map(|len| *len as isize - width as isize)
-                    .collect::<Vec<_>>()
-            );
+            assert!(bad.is_empty(), "width {width}: lines of width {bad:?}");
         }
     }
 

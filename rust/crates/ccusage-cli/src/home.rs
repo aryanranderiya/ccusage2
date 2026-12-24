@@ -18,6 +18,26 @@ pub fn home_dir_in(environment: &Environment) -> Option<PathBuf> {
     )
 }
 
+/// Where ccusage keeps files it can rebuild: `$XDG_CACHE_HOME/ccusage`, or
+/// `~/.cache/ccusage` when that is unset or relative.
+pub fn cache_dir() -> Option<PathBuf> {
+    let environment = Environment::current();
+    cache_dir_under(
+        environment.var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        home_dir_in(&environment),
+    )
+}
+
+fn cache_dir_under(xdg_cache_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    xdg_cache_home
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|home| home.join(".cache"))
+        })
+        .map(|base| base.join("ccusage"))
+}
+
 /// The home directory Node's `os.homedir()` returns: `USERPROFILE` on
 /// Windows, even when a shell such as MSYS sets a different `HOME`, and
 /// [`home_dir_in`] elsewhere or when `USERPROFILE` is unset.
@@ -218,6 +238,19 @@ fn non_empty_path(path: Option<OsString>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_dir_prefers_xdg_then_home() {
+        assert_eq!(
+            cache_dir_under(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u"))),
+            Some(PathBuf::from("/xdg/ccusage")),
+        );
+        assert_eq!(
+            cache_dir_under(None, Some(PathBuf::from("/home/u"))),
+            Some(PathBuf::from("/home/u/.cache/ccusage")),
+        );
+        assert_eq!(cache_dir_under(Some(PathBuf::from("relative")), None), None);
+    }
 
     #[cfg(unix)]
     #[test]

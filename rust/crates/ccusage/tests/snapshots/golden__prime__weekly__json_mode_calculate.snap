@@ -1,0 +1,64 @@
+---
+source: crates/ccusage/tests/golden/mod.rs
+description: COLUMNS=200 ccusage prime weekly --offline --json --mode calculate
+---
+exit: 0
+--- stdout ---
+{
+  "totals": {
+    "cacheCreationTokens": 60,
+    "cacheReadTokens": 1200,
+    "inputTokens": 2000,
+    "outputTokens": 150,
+    "totalCost": 0.005395,
+    "totalTokens": 3410,
+    "unpricedModels": [
+      "[prime] prime-mystery-1"
+    ]
+  },
+  "weekly": [
+    {
+      "cacheCreationTokens": 60,
+      "cacheReadTokens": 1200,
+      "inputTokens": 2000,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003945,
+          "inputTokens": 1000,
+          "modelName": "[prime] claude-sonnet-4-20250514",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        }
+      ],
+      "modelsUsed": [
+        "[prime] claude-sonnet-4-20250514",
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1"
+      ],
+      "outputTokens": 150,
+      "totalCost": 0.005395,
+      "totalTokens": 3410,
+      "week": "2025-12-29"
+    }
+  ]
+}
+
+--- stderr ---

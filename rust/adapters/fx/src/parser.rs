@@ -1,6 +1,6 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
-use ccusage_adapter_common::{jsonl, units::UnitError};
+use ccusage_adapter_common::{collect_files_matching, jsonl, units::UnitError};
 use ccusage_core::{
     Diagnostics, LoadedEntry, TimestampMs, TokenUsageRaw,
     cli::CostMode,
@@ -192,24 +192,24 @@ fn attribute_generation(
                 .project
                 .as_deref()
                 .map(Arc::<str>::from)
-                .unwrap_or_else(|| fallback_project.clone()),
+                .unwrap_or_else(|| Arc::clone(fallback_project)),
         ),
-        None => (no_session.clone(), fallback_project.clone()),
+        None => (Arc::clone(no_session), Arc::clone(fallback_project)),
     }
 }
 
 /// Collects each session's id, start time and workspace from its event log.
 fn load_session_index(data_root: &Path, diagnostics: &Diagnostics) -> Vec<FxSession> {
-    let Ok(read_dir) = fs::read_dir(data_root.join("sessions")) else {
-        return Vec::new();
-    };
+    let mut logs = Vec::new();
+    collect_files_matching(
+        &data_root.join("sessions"),
+        &|path| path.file_name().is_some_and(|name| name == "events.jsonl"),
+        &mut logs,
+        diagnostics,
+    );
     let prefilter = LinePrefilter::all(&[br#""session_started""#]);
     let mut sessions = Vec::new();
-    for dir in read_dir.flatten() {
-        let events = dir.path().join("events.jsonl");
-        if !events.is_file() {
-            continue;
-        }
+    for events in logs {
         let read = jsonl::read_records::<FxEventLine>(
             &events,
             Some(&prefilter),

@@ -862,6 +862,29 @@ exit: 0
       "totalTokens": 0
     },
     {
+      "agent": "fx",
+      "cacheCreationTokens": 20,
+      "cacheReadTokens": 400,
+      "inputTokens": 1000,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.25,
+          "inputTokens": 1000,
+          "modelName": "[fx] zai/glm-5.2",
+          "outputTokens": 200
+        }
+      ],
+      "modelsUsed": [
+        "[fx] zai/glm-5.2"
+      ],
+      "outputTokens": 200,
+      "period": "(no session)",
+      "totalCost": 0.25,
+      "totalTokens": 1620
+    },
+    {
       "agent": "hermes",
       "cacheCreationTokens": 0,
       "cacheReadTokens": 2500,
@@ -2652,6 +2675,38 @@ exit: 0
       "period": "fork-beta",
       "totalCost": 0,
       "totalTokens": 5410
+    },
+    {
+      "agent": "fx",
+      "cacheCreationTokens": 40,
+      "cacheReadTokens": 800,
+      "inputTokens": 800,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 500,
+          "modelName": "[fx] claude-sonnet-4-20250514",
+          "outputTokens": 100
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "modelName": "[fx] fx-mystery-1",
+          "outputTokens": 70
+        }
+      ],
+      "modelsUsed": [
+        "[fx] claude-sonnet-4-20250514",
+        "[fx] fx-mystery-1"
+      ],
+      "outputTokens": 170,
+      "period": "fx-session-a",
+      "totalCost": 0,
+      "totalTokens": 1810
     },
     {
       "agent": "openclaw",
@@ -4895,6 +4950,51 @@ exit: 0
       "totalTokens": 62
     },
     {
+      "agent": "prime",
+      "cacheCreationTokens": 60,
+      "cacheReadTokens": 1200,
+      "inputTokens": 2000,
+      "metadata": {
+        "lastActivity": "2026-01-01T12:00:00.000Z",
+        "projectPath": "project-a"
+      },
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 1000,
+          "modelName": "[prime] claude-sonnet-4-20250514",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        }
+      ],
+      "modelsUsed": [
+        "[prime] claude-sonnet-4-20250514",
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1"
+      ],
+      "outputTokens": 150,
+      "period": "session-a",
+      "totalCost": 0,
+      "totalTokens": 3410
+    },
+    {
       "agent": "antigravity",
       "cacheCreationTokens": 250,
       "cacheReadTokens": 109500,
@@ -5517,12 +5617,12 @@ exit: 0
     }
   ],
   "totals": {
-    "cacheCreationTokens": 17865,
-    "cacheReadTokens": 1309200,
-    "inputTokens": 1261952,
-    "outputTokens": 54416,
-    "totalCost": 24.133300000000002,
-    "totalTokens": 2652927
+    "cacheCreationTokens": 17985,
+    "cacheReadTokens": 1311600,
+    "inputTokens": 1265752,
+    "outputTokens": 54936,
+    "totalCost": 24.383300000000002,
+    "totalTokens": 2659767
   }
 }
 

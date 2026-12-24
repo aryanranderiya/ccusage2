@@ -121,6 +121,8 @@ agent_matrix! {
     zcode => golden::zcode::extra_cases,
     cline => golden::no_extras,
     dsh => golden::dsh::extra_cases,
+    fx => golden::no_extras,
+    prime => golden::no_extras,
 }
 
 #[test]
@@ -878,7 +880,7 @@ fn every_accepted_agent_report_is_in_the_matrix() {
 
     let (kinds, agents): (BTreeSet<&str>, BTreeSet<&str>) = commands
         .iter()
-        .filter(|command| command.as_str() != "telemetry")
+        .filter(|command| !["telemetry", "sync"].contains(&command.as_str()))
         .map(String::as_str)
         .partition(|command| ALL_REPORT_KINDS.contains(command));
     assert_eq!(

@@ -60,10 +60,26 @@ ccusage sync --repo <you>/ccusage-sync  # parse → push → pull → coalesced 
 
 ## Readability
 
-- Numbers never truncate mid-digit: cells that do not fit render as
-  magnitudes (`68,442,263` → `68.44M`).
-- Unified reports drop redundant `[store]` prefixes from model labels since
-  the Agent column already says which tool they came from.
+- `ccusage daily` on a terminal shows a grouped view: one block per day, then
+  agent, then model. Pipes, `--json`, `--breakdown` and `--no-cost` keep the
+  full tables.
+- That view drops `[store]` prefixes from model names, since each block already
+  names its agent.
+
+## Speed
+
+Daily, weekly and monthly reports keep the parsed usage (ids and token counts,
+no message text) of every Claude transcript over 128 KB in
+`~/.cache/ccusage/claude-usage`, and read a transcript again only when it
+changed. Prices and dates are always computed. Deleting the directory is safe.
+
+On 10 GB of logs from two thousand transcripts:
+
+| | Time | Peak memory |
+| --- | --- | --- |
+| Before this cache and the upstream merge | 12.6 s | 3.0 GB |
+| First run | 11.9 s | 0.7 GB |
+| Later runs | 2.3 s | 0.6 GB |
 
 ## Install alias
 
@@ -74,16 +90,12 @@ npm i -g @<your-scope>/ccusage   # or link this checkout
 ccusage2 daily                    # identical to ccusage
 ```
 
-## Building from source
+## Building and installing from source
 
 ```sh
 cd rust
-CCUSAGE_PRICING_JSON_PATH=/path/to/model_prices_and_context_window.json cargo build --release
-# snapshot pinned by flake.lock:
-curl -sL -o /tmp/litellm.json \
-  https://raw.githubusercontent.com/BerriAI/litellm/2dcd45386045b44f5a61952094a3f14c9cbf504e/model_prices_and_context_window.json
+cargo build --release -p ccusage --features fetch-litellm-pricing
+install -m 755 target/release/ccusage ~/.local/bin/ccusage2
 ```
 
----
-
-Below: original upstream README content.
+Use `install`, not `cp`: macOS kills a binary that is overwritten in place.

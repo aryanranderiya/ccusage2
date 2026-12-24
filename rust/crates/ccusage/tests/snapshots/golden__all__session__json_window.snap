@@ -1801,6 +1801,39 @@ exit: 0
       "totalTokens": 2244
     },
     {
+      "agent": "fx",
+      "cacheCreationTokens": 40,
+      "cacheReadTokens": 800,
+      "inputTokens": 800,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003195,
+          "inputTokens": 500,
+          "modelName": "[fx] claude-sonnet-4-20250514",
+          "outputTokens": 100
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[fx] fx-mystery-1",
+          "outputTokens": 70
+        }
+      ],
+      "modelsUsed": [
+        "[fx] claude-sonnet-4-20250514",
+        "[fx] fx-mystery-1"
+      ],
+      "outputTokens": 170,
+      "period": "fx-session-a",
+      "totalCost": 0.003195,
+      "totalTokens": 1810
+    },
+    {
       "agent": "gemini",
       "cacheCreationTokens": 0,
       "cacheReadTokens": 700,
@@ -2198,6 +2231,43 @@ exit: 0
       "period": "sess-d",
       "totalCost": 0.0015,
       "totalTokens": 300
+    },
+    {
+      "agent": "prime",
+      "cacheCreationTokens": 40,
+      "cacheReadTokens": 800,
+      "inputTokens": 1000,
+      "metadata": {
+        "lastActivity": "2026-01-01T12:00:00.000Z",
+        "projectPath": "project-a"
+      },
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        }
+      ],
+      "modelsUsed": [
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1"
+      ],
+      "outputTokens": 100,
+      "period": "session-a",
+      "totalCost": 0.00145,
+      "totalTokens": 1940
     },
     {
       "agent": "copilot",
@@ -3119,16 +3189,18 @@ exit: 0
     }
   ],
   "totals": {
-    "cacheCreationTokens": 9001,
-    "cacheReadTokens": 568414,
-    "inputTokens": 871119,
-    "outputTokens": 31213,
-    "totalCost": 15.016174800000002,
-    "totalTokens": 1485779,
+    "cacheCreationTokens": 9081,
+    "cacheReadTokens": 570014,
+    "inputTokens": 872919,
+    "outputTokens": 31483,
+    "totalCost": 15.020819800000002,
+    "totalTokens": 1489529,
     "unpricedModels": [
       "GLM-5.3",
+      "[fx] fx-mystery-1",
       "[openclaw] openclaw-mystery-1",
       "[pi] pi-mystery-1",
+      "[prime] prime-mystery-1",
       "amp-mystery-1",
       "antigravity-mystery-1",
       "claude-sonnet-4-20250514",

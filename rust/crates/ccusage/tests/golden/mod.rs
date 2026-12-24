@@ -8,6 +8,7 @@ pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod droid;
 pub(crate) mod dsh;
+pub(crate) mod fx;
 pub(crate) mod gemini;
 pub(crate) mod goose;
 pub(crate) mod grok;
@@ -17,6 +18,7 @@ pub(crate) mod kimi;
 pub(crate) mod openclaw;
 pub(crate) mod opencode;
 pub(crate) mod pi;
+pub(crate) mod prime;
 pub(crate) mod qwen;
 pub(crate) mod zcode;
 

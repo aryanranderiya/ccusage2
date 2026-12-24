@@ -1,0 +1,58 @@
+---
+source: crates/ccusage/tests/golden/mod.rs
+description: COLUMNS=200 ccusage prime session --offline --json --since 20251231 --until 20260101
+---
+exit: 0
+--- stdout ---
+{
+  "sessions": [
+    {
+      "cacheCreationTokens": 40,
+      "cacheReadTokens": 800,
+      "firstActivity": "2025-12-31T15:00:00.000Z",
+      "inputTokens": 1000,
+      "lastActivity": "2026-01-01T12:00:00.000Z",
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        }
+      ],
+      "modelsUsed": [
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1"
+      ],
+      "outputTokens": 100,
+      "projectPath": "project-a",
+      "sessionId": "session-a",
+      "totalCost": 0.00145,
+      "totalTokens": 1940
+    }
+  ],
+  "totals": {
+    "cacheCreationTokens": 40,
+    "cacheReadTokens": 800,
+    "inputTokens": 1000,
+    "outputTokens": 100,
+    "totalCost": 0.00145,
+    "totalTokens": 1940,
+    "unpricedModels": [
+      "[prime] prime-mystery-1"
+    ]
+  }
+}
+
+--- stderr ---

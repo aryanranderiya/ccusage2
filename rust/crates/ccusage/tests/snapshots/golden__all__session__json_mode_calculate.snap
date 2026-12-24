@@ -2338,6 +2338,52 @@ exit: 0
       "totalTokens": 1980
     },
     {
+      "agent": "prime",
+      "cacheCreationTokens": 60,
+      "cacheReadTokens": 1200,
+      "inputTokens": 2000,
+      "metadata": {
+        "lastActivity": "2026-01-01T12:00:00.000Z",
+        "projectPath": "project-a"
+      },
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003945,
+          "inputTokens": 1000,
+          "modelName": "[prime] claude-sonnet-4-20250514",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.00145,
+          "inputTokens": 700,
+          "modelName": "[prime] gpt-5",
+          "outputTokens": 50
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[prime] prime-mystery-1",
+          "outputTokens": 50
+        }
+      ],
+      "modelsUsed": [
+        "[prime] claude-sonnet-4-20250514",
+        "[prime] gpt-5",
+        "[prime] prime-mystery-1"
+      ],
+      "outputTokens": 150,
+      "period": "session-a",
+      "totalCost": 0.005395,
+      "totalTokens": 3410
+    },
+    {
       "agent": "pi",
       "cacheCreationTokens": 200,
       "cacheReadTokens": 7000,
@@ -2913,6 +2959,39 @@ exit: 0
       "totalTokens": 1200
     },
     {
+      "agent": "fx",
+      "cacheCreationTokens": 40,
+      "cacheReadTokens": 800,
+      "inputTokens": 800,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.003195,
+          "inputTokens": 500,
+          "modelName": "[fx] claude-sonnet-4-20250514",
+          "outputTokens": 100
+        },
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.0,
+          "inputTokens": 300,
+          "missingPricing": true,
+          "modelName": "[fx] fx-mystery-1",
+          "outputTokens": 70
+        }
+      ],
+      "modelsUsed": [
+        "[fx] claude-sonnet-4-20250514",
+        "[fx] fx-mystery-1"
+      ],
+      "outputTokens": 170,
+      "period": "fx-session-a",
+      "totalCost": 0.003195,
+      "totalTokens": 1810
+    },
+    {
       "agent": "pi",
       "cacheCreationTokens": 50,
       "cacheReadTokens": 2000,
@@ -3113,6 +3192,29 @@ exit: 0
       "period": "b-twin",
       "totalCost": 0.0024000000000000002,
       "totalTokens": 480
+    },
+    {
+      "agent": "fx",
+      "cacheCreationTokens": 20,
+      "cacheReadTokens": 400,
+      "inputTokens": 1000,
+      "modelBreakdowns": [
+        {
+          "cacheCreationTokens": 20,
+          "cacheReadTokens": 400,
+          "cost": 0.002384,
+          "inputTokens": 1000,
+          "modelName": "[fx] zai/glm-5.2",
+          "outputTokens": 200
+        }
+      ],
+      "modelsUsed": [
+        "[fx] zai/glm-5.2"
+      ],
+      "outputTokens": 200,
+      "period": "(no session)",
+      "totalCost": 0.002384,
+      "totalTokens": 1620
     },
     {
       "agent": "pi",
@@ -5506,18 +5608,20 @@ exit: 0
     }
   ],
   "totals": {
-    "cacheCreationTokens": 17825,
-    "cacheReadTokens": 1309170,
-    "inputTokens": 1261942,
-    "outputTokens": 54396,
-    "totalCost": 4.209864625,
-    "totalTokens": 2652827,
+    "cacheCreationTokens": 17945,
+    "cacheReadTokens": 1311570,
+    "inputTokens": 1265742,
+    "outputTokens": 54916,
+    "totalCost": 4.220838625,
+    "totalTokens": 2659667,
     "unpricedModels": [
       "GLM-5.3",
+      "[fx] fx-mystery-1",
       "[openclaw] openclaw-mystery-1",
       "[openclaw] unknown",
       "[pi] pi-mystery-1",
       "[pi] pi-mystery-2",
+      "[prime] prime-mystery-1",
       "amp-mystery-1",
       "antigravity-model-77",
       "antigravity-mystery-1",
