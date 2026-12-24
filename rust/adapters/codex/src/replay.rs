@@ -1,261 +1,823 @@
+use ccusage_adapter_common::{json::JsonText, jsonl};
 use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
-    io::{BufRead, BufReader},
+    collections::{HashMap, HashSet, VecDeque},
+    ops::ControlFlow,
     path::{Path, PathBuf},
-    thread,
 };
 
-use serde_json::Value;
+use ccusage_core::{Diagnostics, Skip, SkipKind};
 
-use crate::{CodexRawUsage, TimestampMs, chunk_file_indexes_by_size, parse_ts_timestamp};
+use crate::{
+    CodexRawUsage, CodexTokenUsageEvent, TimestampMs,
+    fast::{FxHashMap, FxHashSet},
+};
 
-use super::parser::{codex_value_timestamp, visit_codex_session_file};
+use super::{
+    parser::{CodexForkReplay, codex_timestamp_instant, read_parent_history},
+    reader::{PROBE_BUFFER_SIZE, rollout_policy},
+    types::CodexSessionMeta,
+};
 
 pub(super) struct CodexReplayPlan {
     parent_by_child: HashMap<PathBuf, ParentReplay>,
     usage_by_parent: HashMap<PathBuf, ParentUsage>,
+    lineage_edges: Vec<(String, String)>,
 }
 
 struct ParentReplay {
-    /// `None` when the referenced parent log is not part of the scanned files.
     path: Option<PathBuf>,
+    parent_id: String,
+    child_id: Option<String>,
+    unreadable: bool,
     forked_at: Option<TimestampMs>,
+    spawned: bool,
 }
 
-struct ParentUsage {
-    timestamps: Vec<Option<TimestampMs>>,
+#[derive(Default)]
+pub(super) struct ParentUsage {
+    timestamps: Vec<TimestampMs>,
     usage: Vec<CodexRawUsage>,
+    compactions: FxHashMap<String, TimestampMs>,
+}
+
+impl ParentUsage {
+    fn event_bytes(&self) -> usize {
+        self.timestamps.capacity() * size_of::<TimestampMs>()
+            + self.usage.capacity() * size_of::<CodexRawUsage>()
+    }
+
+    pub(super) fn over_budget(
+        &self,
+        timestamps: &FxHashMap<String, TimestampMs>,
+        id_bytes: usize,
+    ) -> bool {
+        self.event_bytes() + id_bytes + timestamps.capacity() * size_of::<(String, TimestampMs)>()
+            > HISTORY_BYTES
+    }
+
+    fn bytes(&self) -> usize {
+        self.event_bytes()
+            + self.compactions.capacity() * size_of::<(String, TimestampMs)>()
+            + self.compactions.keys().map(String::capacity).sum::<usize>()
+    }
+
+    pub(super) fn record(&mut self, event: &CodexTokenUsageEvent) {
+        if event.response_id.is_none() {
+            self.timestamps.push(event.timestamp);
+            self.usage.push(event.raw_usage());
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        compacted: FxHashSet<String>,
+        recorded: FxHashMap<String, TimestampMs>,
+    ) {
+        self.timestamps.shrink_to_fit();
+        self.usage.shrink_to_fit();
+        for id in compacted {
+            if let Some(&timestamp) = recorded.get(&id) {
+                self.compactions.insert(id, timestamp);
+            }
+        }
+    }
+}
+
+// NOTE(2026-12-21): A child may be discovered after its parent. This limit applies both to the queue and to each worker's unconfirmed candidate.
+const HISTORY_BYTES: usize = 4 << 20;
+
+#[derive(Default)]
+pub(super) struct ReplayHistories {
+    parents: FxHashSet<String>,
+    recent: VecDeque<(usize, String, Box<ParentUsage>)>,
+    bytes: usize,
+    retained: FxHashMap<usize, Box<ParentUsage>>,
+}
+
+impl ReplayHistories {
+    pub(super) fn observe(&mut self, index: usize, metadata: &mut CodexSessionMetadata) {
+        if let Some(id) = &metadata.parent_id {
+            self.parents.insert(id.clone());
+        }
+        if let (Some(id), Some(history)) = (&metadata.session_id, metadata.history.take()) {
+            self.bytes += size_of::<(usize, String, ParentUsage)>() + id.len() + history.bytes();
+            self.recent.push_back((index, id.clone(), history));
+            while self.bytes > HISTORY_BYTES {
+                self.settle_oldest();
+            }
+        }
+    }
+
+    fn settle_oldest(&mut self) {
+        if let Some((index, id, history)) = self.recent.pop_front() {
+            self.bytes -= size_of::<(usize, String, ParentUsage)>() + id.len() + history.bytes();
+            if self.parents.contains(&id) {
+                self.retained.insert(index, history);
+            }
+        }
+    }
+
+    pub(super) fn finish(mut self) -> FxHashMap<usize, Box<ParentUsage>> {
+        while !self.recent.is_empty() {
+            self.settle_oldest();
+        }
+        self.retained
+    }
+}
+
+pub(super) struct CodexReplayFile<'a> {
+    pub(super) path: PathBuf,
+    pub(super) sessions_dir: &'a Path,
+    pub(super) metadata: CodexSessionMetadata,
 }
 
 impl CodexReplayPlan {
-    pub(super) fn new<'a>(
-        groups: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
+    pub(super) fn for_selection<'a>(
+        selected: &[(&'a Path, &'a [PathBuf])],
+        available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
         single_thread: bool,
+        diagnostics: &Diagnostics,
     ) -> Self {
-        let files = groups
+        let mut failed_parent_ids = HashSet::new();
+        let files = read_replay_files(
+            &collect_replay_files(selected.iter().copied()),
+            single_thread,
+            Some(diagnostics),
+            &mut failed_parent_ids,
+        );
+        Self::for_metadata(
+            files,
+            available,
+            single_thread,
+            diagnostics,
+            failed_parent_ids,
+        )
+    }
+
+    pub(super) fn for_probes<'a>(
+        probes: Vec<ReplayProbe<'a>>,
+        available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
+        single_thread: bool,
+        diagnostics: &Diagnostics,
+    ) -> Self {
+        let mut failed_parent_ids = HashSet::new();
+        let files = decode_probes(probes, &mut failed_parent_ids);
+        Self::for_metadata(
+            files,
+            available,
+            single_thread,
+            diagnostics,
+            failed_parent_ids,
+        )
+    }
+
+    fn for_metadata<'a>(
+        files: Vec<CodexReplayFile<'a>>,
+        available: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
+        single_thread: bool,
+        diagnostics: &Diagnostics,
+        mut failed_parent_ids: HashSet<String>,
+    ) -> Self {
+        let children = files
+            .iter()
+            .filter(|file| file.metadata.is_fork())
+            .map(|file| file.path.clone())
+            .collect::<HashSet<_>>();
+        if children.is_empty() {
+            return Self {
+                parent_by_child: HashMap::new(),
+                usage_by_parent: HashMap::new(),
+                lineage_edges: Vec::new(),
+            };
+        }
+        let mut metadata = files
             .into_iter()
-            .flat_map(|(sessions_dir, files)| {
-                files.iter().map(move |path| (path.clone(), sessions_dir))
-            })
+            .map(|file| (file.path.clone(), file))
+            .collect::<HashMap<_, _>>();
+        let available = available.into_iter().collect::<Vec<_>>();
+        let missing = collect_replay_files(available.iter().copied())
+            .into_iter()
+            .filter(|(path, _)| !metadata.contains_key(path))
             .collect::<Vec<_>>();
-        let metadata = read_session_metadata(&files, single_thread);
-        // The same session can be reachable from more than one source directory,
-        // so keep the first file and stay independent of source ordering.
-        let mut files_by_session_id = HashMap::new();
-        for ((path, _), metadata) in files.iter().zip(&metadata) {
-            if let Some(session_id) = metadata.session_id.as_deref() {
-                files_by_session_id.entry(session_id).or_insert(path);
+        for file in read_replay_files(&missing, single_thread, None, &mut failed_parent_ids) {
+            metadata.insert(file.path.clone(), file);
+        }
+        let files = available
+            .iter()
+            .flat_map(|(_, paths)| paths.iter())
+            .filter_map(|path| metadata.remove(path))
+            .collect();
+        Self::new(
+            files,
+            Some((&children, &failed_parent_ids)),
+            single_thread,
+            diagnostics,
+        )
+    }
+
+    pub(super) fn new(
+        files: Vec<CodexReplayFile<'_>>,
+        selection: Option<(&HashSet<PathBuf>, &HashSet<String>)>,
+        single_thread: bool,
+        diagnostics: &Diagnostics,
+    ) -> Self {
+        let mut files_by_session_id = HashMap::<String, Vec<PathBuf>>::with_capacity(files.len());
+        for file in &files {
+            if let Some(id) = &file.metadata.session_id {
+                files_by_session_id
+                    .entry(id.clone())
+                    .or_default()
+                    .push(file.path.clone());
             }
         }
         let parent_by_child = files
             .iter()
-            .zip(&metadata)
-            .filter_map(|((child, _), metadata)| {
-                let parent_id = metadata.parent_id.as_deref()?;
-                let path = files_by_session_id
-                    .get(parent_id)
-                    // A session listing itself as its own parent would match its
-                    // whole stream and drop every event it recorded.
-                    .filter(|parent| **parent != child)
-                    .map(|parent| (*parent).clone());
+            .filter(|file| selection.is_none_or(|(children, _)| children.contains(&file.path)))
+            .filter_map(|file| {
+                let parent_id = file.metadata.parent_id.as_deref()?;
+                let path = first_non_child_path(&files_by_session_id, parent_id, &file.path);
+                let unreadable = path.is_none()
+                    && selection.is_some_and(|(_, failed)| failed.contains(parent_id));
+                if unreadable {
+                    diagnostics.record(Skip::unit(
+                        &file.path,
+                        SkipKind::UnreadableForkParent,
+                        format_args!("parent session {parent_id}"),
+                    ));
+                }
                 Some((
-                    child.clone(),
+                    file.path.clone(),
                     ParentReplay {
                         path,
-                        forked_at: metadata.timestamp,
+                        parent_id: parent_id.to_string(),
+                        child_id: file
+                            .metadata
+                            .session_id
+                            .clone()
+                            .filter(|id| !id.trim().is_empty()),
+                        unreadable,
+                        forked_at: file.metadata.timestamp,
+                        spawned: file.metadata.spawned,
                     },
                 ))
             })
             .collect::<HashMap<_, _>>();
         let parent_paths = parent_by_child
             .values()
-            .filter_map(|parent| parent.path.clone())
+            .filter_map(|parent| parent.path.as_ref())
             .collect::<HashSet<_>>();
-        let parents = files
-            .iter()
-            .filter(|(path, _)| parent_paths.contains(path))
-            .cloned()
-            .collect::<Vec<_>>();
-
+        let lineage_edges = files.iter().filter_map(lineage_edge).collect();
+        let mut usage_by_parent = HashMap::with_capacity(parent_paths.len());
+        let mut missing = Vec::new();
+        for file in files {
+            if !parent_paths.contains(&file.path) {
+                continue;
+            }
+            // NOTE(2026-12-21): A rollout can move to the archive between discovery and replay. Reuse the events that actually contributed to this report.
+            if let Some(history) = file.metadata.history {
+                usage_by_parent.insert(file.path, *history);
+            } else {
+                missing.push((file.path, file.sessions_dir));
+            }
+        }
+        usage_by_parent.extend(ccusage_adapter_common::map_parallel(
+            &missing,
+            single_thread,
+            ccusage_adapter_common::Split::BySize(|(path, _)| path.as_path()),
+            |(path, dir)| (path.clone(), read_parent_history(dir, path, diagnostics)),
+        ));
         Self {
+            usage_by_parent,
             parent_by_child,
-            usage_by_parent: read_parent_usage(&parents, single_thread),
+            lineage_edges,
         }
     }
 
-    /// Usage history that `child` replayed from the session it forked from.
-    ///
-    /// Returns `None` for sessions that are not forks. Forked sessions whose
-    /// parent log is unavailable return an empty slice, which tells the parser
-    /// to fall back to the rewritten-second heuristic.
-    pub(super) fn replay_prefix(&self, child: &Path) -> Option<&[CodexRawUsage]> {
+    pub(super) fn lineage_edges(&self) -> &[(String, String)] {
+        &self.lineage_edges
+    }
+
+    pub(super) fn fork_replay(&self, child: &Path) -> Option<CodexForkReplay<'_>> {
         let parent = self.parent_by_child.get(child)?;
+        Some(CodexForkReplay {
+            parent_usage: self.replay_prefix(parent),
+            missing_parent: (parent.path.is_none() && !parent.unreadable)
+                .then_some(parent.parent_id.as_str()),
+            child_id: parent.child_id.as_deref(),
+            ends_at_usage_record: parent.spawned,
+        })
+    }
+
+    fn replay_prefix(&self, parent: &ParentReplay) -> &[CodexRawUsage] {
         let Some(stream) = parent
             .path
             .as_ref()
             .and_then(|path| self.usage_by_parent.get(path))
         else {
-            return Some(&[]);
+            return &[];
         };
-        // Usage the parent recorded after the fork was never replayed, so it must
-        // not mask the child's own events.
         let replay_len = parent.forked_at.map_or(stream.usage.len(), |forked_at| {
             stream
                 .timestamps
                 .iter()
-                .position(|timestamp| timestamp.is_some_and(|timestamp| timestamp > forked_at))
+                .position(|timestamp| *timestamp > forked_at)
                 .unwrap_or(stream.usage.len())
         });
-        Some(&stream.usage[..replay_len])
+        &stream.usage[..replay_len]
+    }
+
+    pub(super) fn is_replayed_compaction(&self, child: &Path, response_id: Option<&str>) -> bool {
+        let Some(response_id) = response_id else {
+            return false;
+        };
+        let Some(parent) = self.parent_by_child.get(child) else {
+            return false;
+        };
+        let Some(timestamp) = parent
+            .path
+            .as_ref()
+            .and_then(|path| self.usage_by_parent.get(path))
+            .and_then(|stream| stream.compactions.get(response_id))
+        else {
+            return false;
+        };
+        parent
+            .forked_at
+            .is_none_or(|forked_at| *timestamp <= forked_at)
     }
 }
 
-fn replay_worker_count(files: usize, single_thread: bool) -> usize {
-    if single_thread || files <= 1 {
-        return 1;
-    }
-    thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files)
+fn first_non_child_path(
+    files_by_session_id: &HashMap<String, Vec<PathBuf>>,
+    parent_id: &str,
+    child: &Path,
+) -> Option<PathBuf> {
+    files_by_session_id
+        .get(parent_id)?
+        .iter()
+        .find(|candidate| candidate.as_path() != child)
+        .cloned()
 }
 
-fn read_session_metadata(
+fn collect_replay_files<'a>(
+    groups: impl IntoIterator<Item = (&'a Path, &'a [PathBuf])>,
+) -> Vec<(PathBuf, &'a Path)> {
+    groups
+        .into_iter()
+        .flat_map(|(sessions_dir, files)| {
+            files.iter().map(move |path| (path.clone(), sessions_dir))
+        })
+        .collect()
+}
+
+pub(super) type ReplayProbe<'a> = (PathBuf, &'a Path, Option<CodexSessionMetadata>);
+
+fn lineage_edge(file: &CodexReplayFile<'_>) -> Option<(String, String)> {
+    Some((
+        file.metadata.session_id.clone()?,
+        file.metadata.lineage_parent_id.clone()?,
+    ))
+}
+
+pub(super) fn read_lineage_edges(
     files: &[(PathBuf, &Path)],
     single_thread: bool,
-) -> Vec<CodexSessionMetadata> {
-    let worker_count = replay_worker_count(files.len(), single_thread);
-    if worker_count <= 1 {
-        return files
-            .iter()
-            .map(|(path, _)| read_codex_session_metadata(path))
-            .collect();
-    }
-    // Every file costs one open plus one line, so split by count instead of by
-    // size, and keep chunks in order so duplicate session ids resolve the same
-    // way as the single-threaded pass.
-    let chunk_size = files.len().div_ceil(worker_count);
-    thread::scope(|scope| {
-        files
-            .chunks(chunk_size)
-            .map(|chunk| {
-                scope.spawn(|| {
-                    chunk
-                        .iter()
-                        .map(|(path, _)| read_codex_session_metadata(path))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flat_map(|handle| {
-                handle
-                    .join()
-                    .expect("codex replay metadata worker panicked")
-            })
-            .collect()
-    })
-}
-
-fn read_parent_usage(
-    parents: &[(PathBuf, &Path)],
-    single_thread: bool,
-) -> HashMap<PathBuf, ParentUsage> {
-    if parents.is_empty() {
-        return HashMap::new();
-    }
-    let worker_count = replay_worker_count(parents.len(), single_thread);
-    let paths = parents
+) -> Vec<(String, String)> {
+    read_replay_files(files, single_thread, None, &mut HashSet::new())
         .iter()
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    let chunks = chunk_file_indexes_by_size(&paths, worker_count);
-    thread::scope(|scope| {
-        chunks
-            .into_iter()
-            .map(|chunk| {
-                scope.spawn(move || {
-                    chunk
-                        .into_iter()
-                        .map(|index| {
-                            let (path, sessions_dir) = &parents[index];
-                            let (timestamps, usage) = read_usage_events(sessions_dir, path)
-                                .into_iter()
-                                .map(|(timestamp, usage)| (parse_ts_timestamp(&timestamp), usage))
-                                .unzip();
-                            (path.clone(), ParentUsage { timestamps, usage })
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .flat_map(|handle| handle.join().expect("codex replay worker panicked"))
-            .collect()
-    })
+        .filter_map(lineage_edge)
+        .collect()
 }
 
-fn read_usage_events(sessions_dir: &Path, path: &Path) -> Vec<(String, CodexRawUsage)> {
-    let mut usage = Vec::new();
-    let _ = visit_codex_session_file(sessions_dir, path, None, |event| {
-        usage.push((
-            event.timestamp,
-            CodexRawUsage {
-                input_tokens: event.input_tokens,
-                cached_input_tokens: event.cached_input_tokens,
-                output_tokens: event.output_tokens,
-                reasoning_output_tokens: event.reasoning_output_tokens,
-                total_tokens: event.total_tokens,
-            },
-        ));
-        Ok(())
-    });
-    usage
+fn read_replay_files<'a>(
+    files: &[(PathBuf, &'a Path)],
+    single_thread: bool,
+    diagnostics: Option<&Diagnostics>,
+    failed_parent_ids: &mut HashSet<String>,
+) -> Vec<CodexReplayFile<'a>> {
+    let read = |(path, sessions_dir): &(PathBuf, &'a Path)| {
+        (
+            path.clone(),
+            *sessions_dir,
+            read_codex_session_metadata(path, diagnostics),
+        )
+    };
+    let probes = ccusage_adapter_common::map_parallel(
+        files,
+        single_thread,
+        ccusage_adapter_common::Split::ByCount,
+        read,
+    );
+    decode_probes(probes, failed_parent_ids)
+}
+
+fn decode_probes<'a>(
+    probes: Vec<ReplayProbe<'a>>,
+    failed_parent_ids: &mut HashSet<String>,
+) -> Vec<CodexReplayFile<'a>> {
+    probes
+        .into_iter()
+        .map(|(path, sessions_dir, metadata)| {
+            if metadata.is_none()
+                && let Some(name) = path.file_name().and_then(|name| name.to_str())
+            {
+                let id = super::rollout_identity(name)
+                    .map_or_else(|| super::normalize_session_id(name), |(thread, _)| thread);
+                failed_parent_ids.insert(id.to_string());
+            }
+            CodexReplayFile {
+                path,
+                sessions_dir,
+                metadata: metadata.unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 #[derive(Default)]
-struct CodexSessionMetadata {
+pub(super) struct CodexSessionMetadata {
+    pub(super) history: Option<Box<ParentUsage>>,
+    pub(super) is_session_meta: bool,
     session_id: Option<String>,
     parent_id: Option<String>,
+    lineage_parent_id: Option<String>,
     timestamp: Option<TimestampMs>,
+    spawned: bool,
 }
 
-fn read_codex_session_metadata(path: &Path) -> CodexSessionMetadata {
-    let Ok(file) = File::open(path) else {
-        return CodexSessionMetadata::default();
-    };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let Ok(bytes_read) = reader.read_line(&mut line) else {
-        return CodexSessionMetadata::default();
-    };
-    if bytes_read == 0 {
-        return CodexSessionMetadata::default();
+impl CodexSessionMetadata {
+    pub(super) fn is_fork(&self) -> bool {
+        self.parent_id.is_some()
     }
-    let Ok(value) = serde_json::from_str::<Value>(&line) else {
+
+    pub(super) fn session_id(&self) -> Option<&str> {
+        self.session_id.as_deref()
+    }
+
+    pub(super) fn lineage_parent_id(&self) -> Option<&str> {
+        self.lineage_parent_id.as_deref()
+    }
+}
+
+fn read_codex_session_metadata(
+    path: &Path,
+    diagnostics: Option<&Diagnostics>,
+) -> Option<CodexSessionMetadata> {
+    jsonl::read(
+        path,
+        diagnostics,
+        rollout_policy(path, PROBE_BUFFER_SIZE, false),
+        |line, _, _| ControlFlow::Break(session_metadata_from_line(path, line.raw)),
+    )
+    .ok()
+    .map(Option::unwrap_or_default)
+}
+
+pub(super) fn session_metadata_from_line(path: &Path, line: &[u8]) -> CodexSessionMetadata {
+    let text = JsonText::new(line);
+    let Ok(value) = text.parse::<CodexSessionMeta<'_>>() else {
         return CodexSessionMetadata::default();
     };
-    let payload = (value.get("type").and_then(Value::as_str) == Some("session_meta"))
-        .then_some(value.get("payload"))
+    let payload = (value.entry_type.as_deref() == Some("session_meta"))
+        .then_some(value.payload.as_ref())
         .flatten();
+    let spawn_parent_id = payload
+        .and_then(|payload| payload.source.as_ref())
+        .and_then(|source| source.subagent.as_ref())
+        .and_then(|subagent| subagent.thread_spawn.as_ref())
+        .and_then(|spawn| spawn.parent_thread_id.as_deref())
+        .filter(|id| !id.is_empty());
+    let session_id = payload.and_then(|payload| payload.id.as_deref());
+    let lineage_parent_id = payload.and_then(|payload| {
+        payload
+            .forked_from_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .or(spawn_parent_id)
+    });
+    let parent_id = lineage_parent_id
+        .filter(|_| payload.is_some_and(|payload| payload.history_base.is_none()))
+        .filter(|_| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(super::rollout_identity)
+                .is_some_and(|(thread, rollout)| thread != rollout && session_id == Some(thread))
+        })
+        .map(str::to_string);
     CodexSessionMetadata {
-        timestamp: codex_value_timestamp(value.get("timestamp")),
-        session_id: payload
-            .and_then(|payload| payload.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        parent_id: payload
-            .and_then(|payload| payload.get("forked_from_id"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                payload
-                    .and_then(|payload| {
-                        payload.pointer("/source/subagent/thread_spawn/parent_thread_id")
+        is_session_meta: value.entry_type.as_deref() == Some("session_meta"),
+        timestamp: codex_timestamp_instant(value.timestamp.as_ref()),
+        session_id: session_id.map(str::to_string),
+        parent_id,
+        lineage_parent_id: lineage_parent_id.map(str::to_string),
+        spawned: spawn_parent_id.is_some(),
+        history: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ccusage_test_support::fs_fixture;
+
+    use super::*;
+
+    #[test]
+    fn discovery_charges_each_distinct_response_id_once() {
+        use crate::parser::visit_codex_session_file_unless_fork;
+        let id = "x".repeat(HISTORY_BYTES / 2);
+        let usage = |suffix| {
+            format!(
+                r#"{{"timestamp":"2026-01-02T00:00:00Z","type":"token_usage_record","payload":{{"response_id":"{id}{suffix}","usage":{{"input_tokens":1}}}}}}"#
+            )
+        };
+        for (second, retained) in [('a', true), ('b', false)] {
+            let fixture = fs_fixture!({
+                "session.jsonl": [
+                    r#"{"type":"session_meta","payload":{"id":"parent"}}"#.to_owned(),
+                    usage('a'),
+                    usage(second),
+                ].join("\n"),
+            });
+            let metadata = visit_codex_session_file_unless_fork(
+                fixture.root(),
+                &fixture.root().join("session.jsonl"),
+                |_| {},
+                &Diagnostics::new("codex"),
+            )
+            .unwrap();
+            assert_eq!(metadata.history.is_some(), retained);
+        }
+    }
+
+    #[test]
+    fn discovery_keeps_known_parents_and_evicts_unreferenced_histories() {
+        let mut histories = ReplayHistories::default();
+        let mut observe = |index: usize, id: &str, parent: Option<&str>| {
+            let mut metadata = CodexSessionMetadata {
+                session_id: Some(id.to_string()),
+                parent_id: parent.map(str::to_string),
+                history: parent.is_none().then(|| {
+                    Box::new(ParentUsage {
+                        usage: Vec::with_capacity(
+                            HISTORY_BYTES / size_of::<CodexRawUsage>() / 2 + 1,
+                        ),
+                        ..ParentUsage::default()
                     })
-                    .and_then(Value::as_str)
-            })
-            .filter(|parent_id| !parent_id.is_empty())
-            .map(str::to_string),
+                }),
+                ..CodexSessionMetadata::default()
+            };
+            histories.observe(index, &mut metadata);
+            assert!(histories.bytes <= HISTORY_BYTES);
+            assert!(metadata.history.is_none());
+        };
+        observe(0, "parent", None);
+        observe(1, "child", Some("parent"));
+        observe(2, "earlier", None);
+        observe(3, "later", None);
+        observe(4, "late-child", Some("earlier"));
+        observe(5, "recent-child", Some("later"));
+        let retained = histories.finish();
+        assert_eq!(retained.len(), 2);
+        assert!(retained.contains_key(&0));
+        assert!(retained.contains_key(&3));
+    }
+
+    #[test]
+    fn metadata_keeps_a_spawn_parent_when_optional_fields_are_malformed() {
+        let metadata = session_metadata_from_line(
+            Path::new("session.jsonl"),
+            br#"{
+            "type": "session_meta",
+            "timestamp": 1767312000,
+            "payload": {
+                "id": false,
+                "forked_from_id": [],
+                "source": {"subagent": {"thread_spawn": {"parent_thread_id": "parent"}}},
+                "base_instructions": {"irrelevant": null}
+            }
+        }"#,
+        );
+        assert!(metadata.is_fork());
+        assert_eq!(metadata.parent_id.as_deref(), Some("parent"));
+        assert_eq!(metadata.session_id, None);
+        assert!(metadata.spawned);
+        assert_eq!(
+            metadata.timestamp,
+            Some(TimestampMs::from_millis(1_767_312_000_000))
+        );
+    }
+
+    #[test]
+    fn metadata_uses_the_last_duplicate_identity() {
+        let metadata = session_metadata_from_line(Path::new("session.jsonl"), br#"{
+            "type": "session_meta",
+            "payload": {"id": "first", "id": "last", "forked_from_id": "old", "forked_from_id": "parent"}
+        }"#);
+        assert_eq!(metadata.session_id.as_deref(), Some("last"));
+        assert_eq!(metadata.parent_id.as_deref(), Some("parent"));
+    }
+    #[test]
+    fn reference_backed_history_keeps_usage_while_physical_forks_dedupe() {
+        ccusage_test_support::install_pricing_snapshots();
+        let parent_id = "01a0bb8c-c7c0-7630-9d82-860b875930f0";
+        let child_id = "01a0cc9d-d8d1-8741-ae93-971c986041a1";
+        let replacement_id = "01a0ddae-e9e2-7852-bfa4-a82da97152b2";
+        for (child_file, history_base, expected) in [
+            (
+                "child.jsonl".to_string(),
+                serde_json::json!({"thread_id":parent_id,"end_ordinal_exclusive":2}),
+                300,
+            ),
+            (
+                "non-object-history.jsonl".to_string(),
+                serde_json::json!("parent"),
+                150,
+            ),
+            (
+                format!("rollout-2026-09-19T12-01-00-{child_id}_{replacement_id}.jsonl"),
+                serde_json::Value::Null,
+                300,
+            ),
+            (
+                format!("backup-{child_id}_{replacement_id}.jsonl"),
+                serde_json::Value::Null,
+                150,
+            ),
+            (
+                format!("rollout-backup-{child_id}_{replacement_id}.jsonl"),
+                serde_json::Value::Null,
+                150,
+            ),
+        ] {
+            let usage = |timestamp: &str| {
+                serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{
+                "type":"token_count","info":{"model":"gpt-5","last_token_usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150}}
+            }}).to_string()
+            };
+            let fixture = fs_fixture!({
+                "parent.jsonl": [
+                    serde_json::json!({"timestamp":"2026-09-19T12:00:00Z","type":"session_meta","payload":{"id":parent_id}}).to_string(),
+                    usage("2026-09-19T12:00:01Z"),
+                ].join("\n"),
+            });
+            fixture.write_file(child_file, [
+                    serde_json::json!({"timestamp":"2026-09-19T12:01:00Z","type":"session_meta","payload":{"id":child_id,"forked_from_id":parent_id,"history_base":history_base}}).to_string(),
+                    usage("2026-09-19T12:02:00Z"),
+                ].join("\n"));
+            for single_thread in [false, true] {
+                let groups = crate::test_support::load_groups_from_directory(
+                    fixture.root(),
+                    &crate::cli::SharedArgs {
+                        single_thread,
+                        timezone: Some(ccusage_core::cli::ReportTimezone::UTC),
+                        ..Default::default()
+                    },
+                    crate::cli::AgentReportKind::Daily,
+                )
+                .unwrap();
+                assert_eq!(
+                    groups.values().map(|group| group.total_tokens).sum::<u64>(),
+                    expected,
+                    "single_thread={single_thread}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_regular_sessions_do_not_open_unrelated_rollouts() {
+        let fixture = fs_fixture!({
+            "current.jsonl": r#"{"type":"session_meta","payload":{"id":"current"}}"#,
+            "other.jsonl.zst": "invalid zstd",
+        });
+        let selected = [fixture.path("current.jsonl")];
+        let available = [selected[0].clone(), fixture.path("other.jsonl.zst")];
+        let diagnostics = Diagnostics::new("codex");
+        let mut visited = false;
+        let plan = CodexReplayPlan::for_selection(
+            &[(fixture.root(), selected.as_slice())],
+            std::iter::once((fixture.root(), available.as_slice())).inspect(|_| visited = true),
+            true,
+            &diagnostics,
+        );
+        assert!(!visited);
+        assert!(plan.parent_by_child.is_empty());
+    }
+
+    #[test]
+    fn bounded_forks_warn_when_the_parent_is_unreadable_or_missing() {
+        ccusage_test_support::Environment::with_var("LOG_LEVEL", "1").run(|| {
+        let usage = |timestamp: &str| {
+            serde_json::json!({"timestamp":timestamp,"type":"event_msg","payload":{
+                "type":"token_count","info":{"model":"gpt-5","last_token_usage":{"input_tokens":100,"output_tokens":50,"total_tokens":150}}
+            }}).to_string()
+        };
+        let replayed = usage("2026-09-19T12:00:01Z");
+        let fixture = fs_fixture!({
+            "child.jsonl": [
+                r#"{"type":"session_meta","timestamp":"2026-09-19T12:01:00Z","payload":{"id":"child","forked_from_id":"parent"}}"#.to_string(),
+                replayed.clone(),
+                usage("2026-09-19T12:02:00Z"),
+            ].join("\n"),
+            "parent.jsonl": [
+                r#"{"type":"session_meta","timestamp":"2026-09-19T12:00:00Z","payload":{"id":"parent"}}"#,
+                &replayed,
+            ].join("\n"),
+            "parent.jsonl.zst": "invalid zstd",
+            "other.jsonl.zst": "invalid zstd",
+        });
+        let child = fixture.path("child.jsonl");
+        let selected = [child.clone()];
+        for (parents, expected_tokens, expected_warning) in [
+            (
+                vec![
+                    fixture.path("parent.jsonl"),
+                    fixture.path("parent.jsonl.zst"),
+                ],
+                150,
+                None,
+            ),
+            (vec![fixture.path("parent.jsonl.zst")], 300, Some(("read", "unreadable"))),
+            (vec![], 300, Some(("find", "missing"))),
+        ] {
+            let mut available = vec![child.clone(), fixture.path("other.jsonl.zst")];
+            available.extend(parents);
+            for single_thread in [true, false] {
+                let diagnostics = Diagnostics::new("codex");
+                let plan = CodexReplayPlan::for_selection(
+                    &[(fixture.root(), &selected)],
+                    [(fixture.root(), available.as_slice())],
+                    single_thread,
+                    &diagnostics,
+                );
+                let mut tokens = 0;
+                crate::parser::visit_codex_session_file_with_diagnostics(
+                    fixture.root(),
+                    &selected[0],
+                    plan.fork_replay(&selected[0]),
+                    |event| tokens += event.total_tokens,
+                    &diagnostics,
+                );
+                assert_eq!(tokens, expected_tokens);
+                let default_warnings = diagnostics.warnings(&crate::cli::SharedArgs::default());
+                let debug_warnings = diagnostics.warnings(&crate::cli::SharedArgs {
+                    debug: true,
+                    ..Default::default()
+                });
+                if let Some((verb, label)) = expected_warning {
+                    let warning = format!("WARN  codex: could not {verb} the parent rollout for 1 forked session. Replayed usage may be counted twice.");
+                    assert_eq!(default_warnings, std::slice::from_ref(&warning));
+                    assert_eq!(
+                        debug_warnings,
+                        [
+                            warning,
+                            format!(
+                                "codex: {label} fork parent: {}: parent session parent",
+                                child.display()
+                            ),
+                        ]
+                    );
+                } else {
+                    assert!(default_warnings.is_empty(), "{default_warnings:?}");
+                    assert!(debug_warnings.is_empty(), "{debug_warnings:?}");
+                }
+            }
+        }
+        })
+    }
+
+    #[test]
+    fn bounded_forks_probe_each_rollout_metadata_once() {
+        let fixture = fs_fixture!({
+            "child.jsonl": r#"{"type":"session_meta","payload":{"id":"child","forked_from_id":"parent"}}"#,
+            "parent.jsonl": r#"{"type":"session_meta","payload":{"id":"parent"}}"#,
+            "other.jsonl.zst": "invalid zstd",
+        });
+        let selected = [fixture.path("child.jsonl")];
+        let parent = fixture.path("parent.jsonl");
+        let available = [
+            selected[0].clone(),
+            parent.clone(),
+            fixture.path("other.jsonl.zst"),
+        ];
+        let diagnostics = Diagnostics::new("codex");
+        let plan = CodexReplayPlan::for_selection(
+            &[(fixture.root(), selected.as_slice())],
+            std::iter::once((fixture.root(), available.as_slice()))
+                .inspect(|_| std::fs::remove_file(&selected[0]).unwrap()),
+            true,
+            &diagnostics,
+        );
+        assert_eq!(
+            plan.parent_by_child[&selected[0]].path.as_ref(),
+            Some(&parent)
+        );
+        assert!(plan.usage_by_parent.contains_key(&parent));
+        assert_eq!(
+            diagnostics.skipped(ccusage_core::SkipKind::ReadInterrupted),
+            0
+        );
+        assert_eq!(diagnostics.skipped(ccusage_core::SkipKind::Unreadable), 0);
     }
 }

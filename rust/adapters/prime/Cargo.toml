@@ -7,8 +7,10 @@ publish.workspace = true
 [dependencies]
 ccusage-adapter-common.workspace = true
 ccusage-adapter-pi.workspace = true
-ccusage-cli.workspace = true
 ccusage-core.workspace = true
 
 [dev-dependencies]
 ccusage-test-support.workspace = true
+
+[lints]
+workspace = true

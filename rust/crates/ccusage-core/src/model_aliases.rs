@@ -1,53 +1,41 @@
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    env,
     sync::{OnceLock, RwLock},
 };
+
+use crate::cli::environment::Environment;
 
 const MODEL_ALIASES_ENV: &str = "CCUSAGE_MODEL_ALIASES";
 
 static MODEL_ALIASES: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
 static TEST_MODEL_ALIASES_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Built-in display aliases, applied after `CCUSAGE_MODEL_ALIASES` (the env
-/// always wins). These rename internal proxy ids to the names people
-/// actually use day to day.
-const BUILTIN_MODEL_ALIASES: &[(&str, &str)] =
-    &[("ox-alpha-free", "stealth ox alpha free")];
+/// Display names for internal proxy ids; `CCUSAGE_MODEL_ALIASES` wins.
+const BUILTIN_MODEL_ALIASES: &[(&str, &str)] = &[("ox-alpha-free", "stealth ox alpha free")];
 
-fn lookup_alias(
-    aliases: &BTreeMap<String, String>,
-    model: &str,
-) -> Option<String> {
-    let direct = || -> Option<String> {
-        aliases.get(model).filter(|alias| !alias.is_empty()).cloned().or_else(|| {
-            BUILTIN_MODEL_ALIASES
-                .iter()
-                .find(|(from, _)| *from == model)
-                .map(|(_, to)| (*to).to_string())
-        })
+fn lookup_alias<'a>(aliases: &'a BTreeMap<String, String>, model: &str) -> Option<&'a str> {
+    let direct = |model: &str| {
+        aliases
+            .get(model)
+            .filter(|alias| !alias.is_empty())
+            .map(String::as_str)
+            .or_else(|| {
+                BUILTIN_MODEL_ALIASES
+                    .iter()
+                    .find(|(from, _)| *from == model)
+                    .map(|(_, to)| *to)
+            })
     };
-    // Store-prefixed ids ("[pi] ox-alpha-free") resolve against their bare
-    // model id so display aliases apply across every source.
-    if let Some(alias) = direct() {
-        return Some(alias);
-    }
-    if let Some(rest) = model.strip_prefix('[')
-        && let Some((_, bare)) = rest.split_once("] ")
-    {
-        return lookup_alias(aliases, bare);
-    }
-    None
+    // Store-prefixed ids ("[pi] ox-alpha-free") resolve against the bare id.
+    direct(model).or_else(|| direct(model.strip_prefix('[')?.split_once("] ")?.1))
 }
 
-/// Resolves a model name through `CCUSAGE_MODEL_ALIASES`, built-in aliases,
-/// including `-fast` variants.
 pub fn resolve_model_name(model: &str) -> Cow<'_, str> {
     let aliases = model_aliases();
     let aliases = aliases.read().unwrap_or_else(|error| error.into_inner());
     if let Some(alias) = lookup_alias(&aliases, model) {
-        return Cow::Owned(alias);
+        return Cow::Owned(alias.to_string());
     }
     if let Some(base_model) = model.strip_suffix("-fast")
         && let Some(alias) = lookup_alias(&aliases, base_model)
@@ -62,7 +50,8 @@ fn model_aliases() -> &'static RwLock<BTreeMap<String, String>> {
 }
 
 fn load_model_aliases_from_env() -> BTreeMap<String, String> {
-    env::var(MODEL_ALIASES_ENV)
+    Environment::current()
+        .var(MODEL_ALIASES_ENV)
         .ok()
         .map(|raw| parse_model_aliases(&raw))
         .unwrap_or_default()
@@ -81,15 +70,14 @@ fn parse_model_aliases(raw: &str) -> BTreeMap<String, String> {
         .and_then(|inner| inner.strip_suffix('}'))
         .unwrap_or(trimmed);
 
-    stripped
-        .split([',', ';', '\n'])
-        .filter_map(|pair| {
-            let (from, to) = pair.split_once('=')?;
-            let from = from.trim();
-            let to = to.trim();
-            (!from.is_empty() && !to.is_empty()).then(|| (from.to_string(), to.to_string()))
-        })
-        .collect()
+    let mut aliases = BTreeMap::new();
+    aliases.extend(stripped.split([',', ';', '\n']).filter_map(|pair| {
+        let (from, to) = pair.split_once('=')?;
+        let from = from.trim();
+        let to = to.trim();
+        (!from.is_empty() && !to.is_empty()).then(|| (from.to_string(), to.to_string()))
+    }));
+    aliases
 }
 
 #[doc(hidden)]
@@ -178,13 +166,8 @@ mod tests {
         assert_eq!(resolve_model_name("private-alpha"), "gpt-5.5");
         assert_eq!(resolve_model_name("private-alpha-fast"), "gpt-5.5-fast");
         assert_eq!(resolve_model_name("gpt-5"), "gpt-5");
-        assert_eq!(
-            resolve_model_name("ox-alpha-free"),
-            "stealth ox alpha free"
-        );
-        assert_eq!(
-            resolve_model_name("[pi] ox-alpha-free"),
-            "stealth ox alpha free"
-        );
+        for proxied in ["ox-alpha-free", "[pi] ox-alpha-free"] {
+            assert_eq!(resolve_model_name(proxied), "stealth ox alpha free");
+        }
     }
 }

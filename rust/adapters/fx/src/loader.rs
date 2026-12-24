@@ -1,76 +1,66 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::fs;
 
-use crate::{LoadedEntry, PricingMap, Result, cli::SharedArgs, debug_log, parse_tz};
+use ccusage_adapter_common::{
+    dedupe::dedupe_first_wins, source::LoadContext, units::read_typed_units_flat,
+};
+use ccusage_core::{LoadedEntry, Result};
 
 use super::{parser, paths};
 
-pub fn load_entries(
-    shared: &SharedArgs,
-    custom_path: Option<&str>,
-    pricing: Option<&PricingMap>,
-) -> Result<Vec<LoadedEntry>> {
-    crate::progress::track_usage_load(
-        crate::progress::UsageLoadAgent("fx"),
-        shared.json,
-        || load_entries_inner(shared, custom_path, pricing),
-    )
-}
-
-fn load_entries_inner(
-    shared: &SharedArgs,
-    custom_path: Option<&str>,
-    pricing: Option<&PricingMap>,
-) -> Result<Vec<LoadedEntry>> {
-    load_entries_from_paths(shared, paths::paths(custom_path)?, pricing)
-}
-
-fn load_entries_from_paths(
-    shared: &SharedArgs,
-    paths: Vec<PathBuf>,
-    pricing: Option<&PricingMap>,
-) -> Result<Vec<LoadedEntry>> {
-    let tz = parse_tz(shared.timezone.as_deref());
-    let mut entries = Vec::new();
-    let mut seen = HashSet::new();
-    for path in paths {
-        // fx writes every generation fact into a single usage.jsonl at the
-        // root of each data directory; session directories only contribute
-        // attribution (session id + workspace), never extra token rows.
-        let result = parser::read_data_dir(&path, tz.as_ref(), shared.mode, pricing)
-            .unwrap_or_else(|error| {
-                debug_log(
-                    shared,
-                    format!("Failed to read fx data dir {}: {error}", path.display()),
-                );
-                Vec::new()
-            });
-        for entry in result {
-            let id = parser::entry_id(&entry);
-            if seen.insert(id) {
-                entries.push(entry);
-            }
-        }
-    }
-    entries.sort_by_key(|entry| entry.timestamp);
+pub(super) fn load_entries(cx: &LoadContext<'_>) -> Result<Vec<LoadedEntry>> {
+    // Every generation is in the root ledger; a data directory without one has no usage.
+    let mut dirs = paths::paths(cx.options.fx_path);
+    dirs.retain(|dir| fs::exists(dir.join(parser::LEDGER)).unwrap_or(true));
+    let loaded = read_typed_units_flat(&dirs, cx.shared.single_thread, cx.diagnostics, |dir| {
+        parser::read_data_dir(
+            dir,
+            cx.window.timezone(),
+            cx.shared.mode,
+            cx.pricing.table(cx.shared.mode),
+            cx.diagnostics,
+        )
+    });
+    let mut entries = dedupe_first_wins(loaded, parser::entry_id);
+    LoadedEntry::sort_by_timestamp(&mut entries);
     Ok(entries)
 }
 
-pub fn has_data() -> bool {
+pub(super) fn has_data() -> bool {
     paths::paths(None)
-        .is_ok_and(|dirs| dirs.iter().any(|dir| dir.join("usage.jsonl").is_file()))
+        .iter()
+        .any(|dir| dir.join(parser::LEDGER).is_file())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PricingMap;
-    use ccusage_test_support::{EnvVarGuard, fs_fixture};
+    use ccusage_adapter_common::source::SourceOptions;
+    use ccusage_core::{
+        PricingMap,
+        cli::{ReportTimezone, SharedArgs},
+    };
+    use ccusage_test_support::{Environment, Fixture, fs_fixture};
 
-    fn shared_args() -> SharedArgs {
-        SharedArgs {
-            timezone: Some("UTC".to_string()),
+    fn load(fx_path: &str) -> Vec<LoadedEntry> {
+        ccusage_test_support::install_pricing_snapshots();
+        let shared = SharedArgs {
+            timezone: Some(ReportTimezone::UTC),
             ..SharedArgs::default()
-        }
+        };
+        ccusage_adapter_common::testing::entries(
+            &crate::SOURCE,
+            &shared,
+            SourceOptions {
+                fx_path: Some(fx_path),
+                ..SourceOptions::default()
+            },
+            Some(&PricingMap::load_embedded()),
+        )
+        .unwrap()
+    }
+
+    fn fx_dir(fixture: &Fixture) -> String {
+        fixture.path(".fx").to_string_lossy().into_owned()
     }
 
     #[test]
@@ -88,25 +78,22 @@ mod tests {
             ]
             .join("\n"),
         });
-        let _home = EnvVarGuard::set("HOME", fixture.root());
-        let entries = load_entries(&shared_args(), None, Some(&PricingMap::load_embedded()))
-            .expect("load fx entries");
+        let entries = load(&fx_dir(&fixture));
 
         assert_eq!(entries.len(), 2);
         let first = &entries[0];
-        assert_eq!(first.data.message.id.as_deref(), Some("gen_1"));
+        assert_eq!(first.message_id.as_deref(), Some("gen_1"));
         assert_eq!(first.session_id.as_ref(), "1787166124307-abc");
         assert_eq!(first.project.as_ref(), "/Users/me/Projects/alpha");
         assert_eq!(first.model.as_deref(), Some("[fx] zai/glm-5.2"));
         assert_eq!(
-            first.data.cost_usd,
+            first.recorded_cost,
             Some(0.01),
             "embedded display cost must survive"
         );
         let second = &entries[1];
         assert_eq!(
-            second.data.message.usage.cache_creation_input_tokens,
-            2,
+            second.usage.cache_creation_input_tokens, 2,
             "cache write tokens map from cache_write_tokens"
         );
     }
@@ -116,9 +103,8 @@ mod tests {
         let fixture = fs_fixture!({
             ".fx/usage.jsonl": r#"{"schema_version":1,"kind":"generation","fact":{"id":"gen_early","created_at_ms":1000,"model":"m","input_tokens":3,"output_tokens":4,"cache_read_tokens":0,"cache_write_tokens":0,"total_cost":0}}"#,
         });
-        let _home = EnvVarGuard::set("HOME", fixture.root());
 
-        let entries = load_entries(&shared_args(), None, None).unwrap();
+        let entries = load(&fx_dir(&fixture));
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].session_id.as_ref(), "(no session)");
@@ -130,9 +116,8 @@ mod tests {
         let fixture = fs_fixture!({
             ".fx/usage.jsonl": r#"{"schema_version":1,"kind":"generation","fact":{"id":"gen_zero","created_at_ms":1787166150000,"model":"zai/glm-5.2","input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"total_cost":0}}"#,
         });
-        let _home = EnvVarGuard::set("HOME", fixture.root());
 
-        let entries = load_entries(&shared_args(), None, None).unwrap();
+        let entries = load(&fx_dir(&fixture));
 
         assert!(entries.is_empty());
     }
@@ -147,8 +132,7 @@ mod tests {
         let two = fixture.path("two").to_string_lossy().to_string();
         let combined = format!("{one},{two}");
 
-        let entries =
-            load_entries(&shared_args(), Some(&combined), None).unwrap();
+        let entries = load(&combined);
 
         assert_eq!(entries.len(), 1, "same generation id across dirs dedupes");
     }
@@ -158,8 +142,8 @@ mod tests {
         let fixture = fs_fixture!({
             ".fx/usage.jsonl": "{}\n",
         });
-        let _home = EnvVarGuard::set("HOME", fixture.root());
-        assert!(has_data());
+        Environment::with_vars([("HOME", Some(fixture.root().into())), ("FX_HOME", None)])
+            .run(|| assert!(has_data()));
     }
 
     #[test]
@@ -167,7 +151,7 @@ mod tests {
         let fixture = fs_fixture!({
             "sessions/abc/events.jsonl": "{}",
         });
-        let _home = EnvVarGuard::set("HOME", fixture.root());
-        assert!(!has_data());
+        Environment::with_vars([("HOME", Some(fixture.root().into())), ("FX_HOME", None)])
+            .run(|| assert!(!has_data()));
     }
 }

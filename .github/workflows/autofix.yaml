@@ -1,0 +1,40 @@
+name: autofix.ci
+
+on:
+  pull_request:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: autofix-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  autofix:
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup-nix-cache
+        with:
+          disk-job: preflight
+      - name: Regenerate Bun derivations
+        run: nix run .#generate-bun-nix
+      - name: Apply formatting and lint fixes
+        run: |
+          nix fmt
+          git restore --worktree -- .github
+      - name: Push fixes with autofix.ci
+        uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a # v1.3.4
+        with:
+          fail-fast: false
+          commit-message: 'chore: format'

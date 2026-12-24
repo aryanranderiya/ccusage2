@@ -1,102 +1,169 @@
 use crate::{
     cli::CostMode,
-    pricing::{Pricing, PricingMap},
-    types::{Speed, UsageEntry},
+    pricing::{
+        BillingRoute, LongContextMode, LongContextRates, Pricing, PricingHandle, PricingMap,
+    },
+    types::Speed,
 };
 
-const CACHE_CREATE_1H_INPUT_MULTIPLIER: f64 = 2.0;
-
-pub fn calculate_cost(data: &UsageEntry, mode: CostMode, pricing: Option<&PricingMap>) -> f64 {
-    calculate_cost_for_usage(
-        data.message.model.as_deref(),
-        data.message.usage,
-        data.cost_usd,
-        mode,
-        pricing,
-    )
+/// Whether an entry's usage is one model request or a total over several.
+///
+/// The long-context tier is chosen per request, so it applies only to
+/// `Request` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageGranularity {
+    Request,
+    Aggregate,
 }
 
-pub fn calculate_cost_for_usage(
-    model: Option<&str>,
-    usage: crate::TokenUsageRaw,
-    cost_usd: Option<f64>,
-    mode: CostMode,
-    pricing: Option<&PricingMap>,
-) -> f64 {
-    match mode {
-        CostMode::Display => cost_usd.unwrap_or(0.0),
-        CostMode::Auto => {
-            cost_usd.unwrap_or_else(|| calculate_cost_from_tokens(model, usage, pricing))
+pub struct EntryPricing<'a> {
+    pub usage: crate::TokenUsageRaw,
+    pub granularity: UsageGranularity,
+    /// Explicit reasoning tokens outside the recorded output bucket.
+    pub reasoning_tokens: u64,
+    pub reported_model: Option<&'a str>,
+    pub candidates: &'a [(&'a str, crate::pricing::MatchKind)],
+    pub stored_cost: Option<f64>,
+    pub timestamp: Option<crate::TimestampMs>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EntryPrice<'a> {
+    pub cost: f64,
+    pub matched: Option<&'a str>,
+    pub missing_pricing: bool,
+    pub estimated: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PriceTable<'a> {
+    Display,
+    Auto(&'a PricingMap),
+    Calculate(&'a PricingMap),
+}
+
+impl<'a> PriceTable<'a> {
+    pub fn for_map(mode: CostMode, map: &'a PricingMap) -> Self {
+        match mode {
+            CostMode::Display => Self::Display,
+            CostMode::Auto => Self::Auto(map),
+            CostMode::Calculate => Self::Calculate(map),
         }
-        CostMode::Calculate => calculate_cost_from_tokens(model, usage, pricing),
+    }
+
+    pub fn as_map(&self) -> Option<&PricingMap> {
+        self.map_for_entry(None)
+    }
+
+    pub fn map_for_entry(&self, stored_cost: Option<f64>) -> Option<&PricingMap> {
+        match self {
+            Self::Display => None,
+            Self::Auto(_) if stored_cost.is_some() => None,
+            Self::Auto(map) | Self::Calculate(map) => Some(map),
+        }
     }
 }
 
-pub fn missing_pricing_model_for_usage(
-    model: Option<&str>,
-    usage: crate::TokenUsageRaw,
-    cost_usd: Option<f64>,
-    mode: CostMode,
-    pricing: Option<&PricingMap>,
-) -> Option<String> {
-    if mode == CostMode::Display || (mode == CostMode::Auto && cost_usd.is_some()) {
-        return None;
-    }
-    missing_pricing_model_for_token_total(model, crate::total_usage_tokens(usage), pricing)
+pub fn price_entry<'a>(entry: EntryPricing<'a>, pricing: PriceTable<'_>) -> EntryPrice<'a> {
+    price_entry_with(entry, pricing, |map, entry| {
+        map.resolve_at(entry.reported_model, entry.candidates, entry.timestamp)
+    })
 }
 
-pub fn missing_pricing_model_for_token_total(
-    model: Option<&str>,
-    total_tokens: u64,
-    pricing: Option<&PricingMap>,
-) -> Option<String> {
-    if total_tokens == 0 {
-        return None;
-    }
-    let model = model?;
-    let pricing = pricing?;
-    pricing
-        .find(model)
-        .is_none()
-        .then(|| crate::model_aliases::resolve_model_name(model).into_owned())
+pub fn price_entry_on_route<'a>(
+    entry: EntryPricing<'a>,
+    route: BillingRoute,
+    pricing: PriceTable<'_>,
+) -> EntryPrice<'a> {
+    price_entry_with(entry, pricing, |map, entry| {
+        map.resolve_on_route_at(
+            entry.reported_model,
+            entry.candidates,
+            route,
+            entry.timestamp,
+        )
+    })
 }
 
-pub fn missing_pricing_model_for_candidates(
+fn price_entry_with<'a>(
+    entry: EntryPricing<'a>,
+    pricing: PriceTable<'_>,
+    resolve: impl FnOnce(&PricingMap, &EntryPricing<'a>) -> Option<(&'a str, Pricing)>,
+) -> EntryPrice<'a> {
+    let Some(map) = pricing.map_for_entry(entry.stored_cost) else {
+        return EntryPrice {
+            cost: entry.stored_cost.unwrap_or(0.0),
+            matched: None,
+            missing_pricing: false,
+            estimated: false,
+        };
+    };
+    let usage = crate::TokenUsageRaw {
+        output_tokens: entry
+            .usage
+            .output_tokens
+            .saturating_add(entry.reasoning_tokens),
+        ..entry.usage
+    };
+    match resolve(map, &entry) {
+        Some((model, rates)) => EntryPrice {
+            cost: cost_at_speed(usage, &rates_for(entry.granularity, rates)),
+            matched: Some(model),
+            missing_pricing: false,
+            estimated: rates.estimated,
+        },
+        None => EntryPrice {
+            cost: 0.0,
+            matched: None,
+            missing_pricing: !entry.candidates.is_empty() && crate::total_usage_tokens(usage) != 0,
+            estimated: false,
+        },
+    }
+}
+
+pub fn price_resolved_usage(
     model: &str,
-    candidates: impl IntoIterator<Item = String>,
-    total_tokens: u64,
-    pricing: Option<&PricingMap>,
-) -> Option<String> {
-    if total_tokens == 0 {
-        return None;
-    }
-    let pricing = pricing?;
-    candidates
-        .into_iter()
-        .all(|candidate| pricing.find(&candidate).is_none())
-        .then(|| crate::model_aliases::resolve_model_name(model).into_owned())
-}
-
-fn calculate_cost_from_tokens(
-    model: Option<&str>,
     usage: crate::TokenUsageRaw,
-    pricing: Option<&PricingMap>,
-) -> f64 {
-    let Some(model) = model else {
-        return 0.0;
-    };
-    let Some(pricing) = pricing.and_then(|pricing| pricing.find(model)) else {
-        return 0.0;
-    };
-    let multiplier = if matches!(usage.speed, Some(Speed::Fast)) {
-        pricing.fast_multiplier
-    } else {
-        1.0
-    };
-    calculate_cost_from_pricing(usage, pricing) * multiplier
+    timestamp: crate::TimestampMs,
+    rates: Option<&PricingHandle>,
+) -> (f64, Option<String>) {
+    match rates {
+        Some(handle) => (
+            handle.with_rates_at(Some(timestamp), |rates| cost_at_speed(usage, rates)),
+            None,
+        ),
+        None => {
+            let missing = (crate::total_usage_tokens(usage) != 0)
+                .then(|| crate::model_aliases::resolve_model_name(model).into_owned());
+            (0.0, missing)
+        }
+    }
 }
 
-pub fn calculate_cost_from_pricing(usage: crate::TokenUsageRaw, pricing: Pricing) -> f64 {
+// NOTE(2026-11-20, #2365): Vendors choose the long-context tier per request. An aggregate entry records no per-request split, so it is priced at the base tier as the closest estimate.
+fn rates_for(granularity: UsageGranularity, mut rates: Pricing) -> Pricing {
+    if granularity == UsageGranularity::Aggregate {
+        rates.long_context = None;
+    }
+    rates
+}
+
+fn cost_at_speed(usage: crate::TokenUsageRaw, rates: &Pricing) -> f64 {
+    let fast = matches!(usage.speed, Some(Speed::Fast));
+    let multiplier = if fast { rates.fast_multiplier } else { 1.0 };
+    calculate_cost_from_pricing(usage, &rates.at_speed(fast)) * multiplier
+}
+
+// NOTE(2026-11-21, #2199): Kilo, Hermes, and OpenCode write a cost of 0 both for free usage and when the provider returned no cost. A non-positive cost is treated as not recorded: the tokens are priced instead, which still comes to $0 for a model whose price is zero.
+pub fn recorded_cost(cost: Option<f64>) -> Option<f64> {
+    cost.filter(|cost| *cost > 0.0)
+}
+
+pub fn stored_cost_for_mode(cost_usd: Option<f64>, mode: CostMode) -> Option<f64> {
+    cost_usd.filter(|_| mode == CostMode::Auto)
+}
+
+fn calculate_cost_from_pricing(usage: crate::TokenUsageRaw, pricing: &Pricing) -> f64 {
     let (cache_create_5m_tokens, cache_create_1h_tokens) =
         if let Some(breakdown) = usage.cache_creation {
             (
@@ -106,77 +173,57 @@ pub fn calculate_cost_from_pricing(usage: crate::TokenUsageRaw, pricing: Pricing
         } else {
             (usage.cache_creation_input_tokens, 0)
         };
-    let cache_create_1h_cost = pricing.input * CACHE_CREATE_1H_INPUT_MULTIPLIER;
-    let cache_create_1h_cost_above_200k = pricing
-        .input_above_200k
-        .map(|c| c * CACHE_CREATE_1H_INPUT_MULTIPLIER);
-
-    // Two-stage pricing: a per-model `long_context_threshold` means the
-    // request's input size selects the tier and every bucket is billed entirely
-    // at that tier's rate. The whole request switches once input exceeds the
-    // threshold, so this is not a marginal breakpoint. This mirrors the Codex
-    // per-request tiering in `calculate_codex_model_cost`.
-    //
-    // `input_tokens` here is the uncached remainder - adapters normalize usage
-    // into the Claude shape - but the vendor's tier is chosen by the request's
-    // whole context, cached or not: a Grok turn re-reading 8M cached tokens
-    // with 10K fresh ones is a long-context request, not a short one.
-    if let Some(threshold) = pricing.long_context_threshold {
-        // Saturating: the counters come from lenient JSONL parsing, and a
-        // corrupt line must not wrap the sum below the threshold or abort under
-        // overflow checks.
+    let cache_create_1h_cost = pricing.one_hour_cache_creation_rate();
+    let cache_create = pricing.cache_creation_rate();
+    let cache_read = pricing.cache_read_rate_at(pricing.input);
+    if let Some(context) = pricing
+        .long_context
+        .filter(|context| context.mode == LongContextMode::WholeRequest)
+    {
         let context_tokens = usage
             .input_tokens
             .saturating_add(usage.cache_read_input_tokens)
             .saturating_add(cache_create_5m_tokens)
             .saturating_add(cache_create_1h_tokens);
-        let long_context = context_tokens > threshold;
-        let rate = |base: f64, above: Option<f64>| {
-            if long_context {
-                above.unwrap_or(base)
-            } else {
-                base
-            }
+        let rates = if context_tokens > context.threshold {
+            pricing.whole_request_rates(context)
+        } else {
+            LongContextRates::default()
         };
-        return usage.input_tokens as f64 * rate(pricing.input, pricing.input_above_200k)
-            + usage.output_tokens as f64 * rate(pricing.output, pricing.output_above_200k)
-            + cache_create_5m_tokens as f64
-                * rate(pricing.cache_create, pricing.cache_create_above_200k)
+        return usage.input_tokens as f64 * rates.input.unwrap_or(pricing.input)
+            + usage.output_tokens as f64 * rates.output.unwrap_or(pricing.output)
+            + cache_create_5m_tokens as f64 * rates.cache_create.unwrap_or(cache_create)
             + cache_create_1h_tokens as f64
-                * rate(cache_create_1h_cost, cache_create_1h_cost_above_200k)
-            + usage.cache_read_input_tokens as f64
-                * rate(pricing.cache_read, pricing.cache_read_above_200k);
+                * rates.cache_create_1h.unwrap_or(cache_create_1h_cost)
+            + usage.cache_read_input_tokens as f64 * rates.cache_read.unwrap_or(cache_read);
     }
 
-    // LiteLLM `*_above_200k_tokens` data keeps its marginal above-threshold
-    // semantics at the default 200K boundary.
-    let threshold = crate::pricing::DEFAULT_LONG_CONTEXT_THRESHOLD_TOKENS;
-    tiered_cost(
-        usage.input_tokens,
-        pricing.input,
-        pricing.input_above_200k,
-        threshold,
-    ) + tiered_cost(
-        usage.output_tokens,
-        pricing.output,
-        pricing.output_above_200k,
-        threshold,
-    ) + tiered_cost(
-        cache_create_5m_tokens,
-        pricing.cache_create,
-        pricing.cache_create_above_200k,
-        threshold,
-    ) + tiered_cost(
-        cache_create_1h_tokens,
-        cache_create_1h_cost,
-        cache_create_1h_cost_above_200k,
-        threshold,
-    ) + tiered_cost(
-        usage.cache_read_input_tokens,
-        pricing.cache_read,
-        pricing.cache_read_above_200k,
-        threshold,
-    )
+    let rates = pricing
+        .long_context
+        .map(|context| context.rates)
+        .unwrap_or_default();
+    let cache_create_1h_cost_above_200k = pricing.one_hour_cache_creation_rate_above_200k();
+    let threshold = pricing.long_context_split_threshold();
+    tiered_cost(usage.input_tokens, pricing.input, rates.input, threshold)
+        + tiered_cost(usage.output_tokens, pricing.output, rates.output, threshold)
+        + tiered_cost(
+            cache_create_5m_tokens,
+            cache_create,
+            rates.cache_create,
+            threshold,
+        )
+        + tiered_cost(
+            cache_create_1h_tokens,
+            cache_create_1h_cost,
+            cache_create_1h_cost_above_200k,
+            threshold,
+        )
+        + tiered_cost(
+            usage.cache_read_input_tokens,
+            cache_read,
+            rates.cache_read,
+            threshold,
+        )
 }
 
 pub fn tiered_cost(tokens: u64, base: f64, above: Option<f64>, threshold: u64) -> f64 {
@@ -191,178 +238,15 @@ pub fn tiered_cost(tokens: u64, base: f64, above: Option<f64>, threshold: u64) -
     tokens as f64 * base
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::{
-        cli::CostMode,
-        pricing::PricingMap,
-        types::{CacheCreationRaw, TokenUsageRaw},
-    };
-
-    use super::calculate_cost_for_usage;
-
-    fn pricing() -> PricingMap {
-        let mut pricing = PricingMap::default();
-        pricing.load_json(
-            r#"{
-                "test-model": {
-                    "input_cost_per_token": 1.0,
-                    "output_cost_per_token": 10.0,
-                    "cache_creation_input_token_cost": 1.25,
-                    "cache_read_input_token_cost": 0.1,
-                    "input_cost_per_token_above_200k_tokens": 2.0,
-                    "cache_creation_input_token_cost_above_200k_tokens": 1.5
-                }
-            }"#,
-        );
-        pricing
-    }
-
-    #[test]
-    fn prices_cache_creation_breakdown_by_duration() {
-        let usage = TokenUsageRaw {
-            cache_creation_input_tokens: 999,
-            cache_read_input_tokens: 30,
-            cache_creation: Some(CacheCreationRaw {
-                ephemeral_5m_input_tokens: 10,
-                ephemeral_1h_input_tokens: 20,
-            }),
-            ..TokenUsageRaw::default()
-        };
-
-        let cost = calculate_cost_for_usage(
-            Some("test-model"),
-            usage,
-            None,
-            CostMode::Calculate,
-            Some(&pricing()),
-        );
-
-        assert!((cost - 55.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn falls_back_to_flat_cache_creation_rate_without_breakdown() {
-        let usage = TokenUsageRaw {
-            cache_creation_input_tokens: 10,
-            ..TokenUsageRaw::default()
-        };
-
-        let cost = calculate_cost_for_usage(
-            Some("test-model"),
-            usage,
-            None,
-            CostMode::Calculate,
-            Some(&pricing()),
-        );
-
-        assert!((cost - 12.5).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn prices_two_stage_model_as_whole_request_at_long_context_rates() {
-        let pricing = PricingMap::load_embedded();
-
-        // gpt-5.6-sol has a 272K threshold with long-context rates of
-        // $10/$45 per 1M input/output tokens and a $1 per 1M cache-read rate.
-        let long = TokenUsageRaw {
-            input_tokens: 300_000,
-            output_tokens: 1_000,
-            cache_read_input_tokens: 100,
-            ..TokenUsageRaw::default()
-        };
-        let cost = calculate_cost_for_usage(
-            Some("gpt-5.6-sol"),
-            long,
-            None,
-            CostMode::Calculate,
-            Some(&pricing),
-        );
-        // The whole request switches to long rates once input exceeds 272K,
-        // including the output and cache-read buckets that are individually
-        // far below the threshold: 3.0 + 0.045 + 0.0001.
-        assert!((cost - 3.0451).abs() < 1e-9, "long-context cost was {cost}");
-
-        // Below the threshold every bucket stays on the short-context rates:
-        // 0.5 + 0.03 + 0.00005.
-        let short = TokenUsageRaw {
-            input_tokens: 100_000,
-            output_tokens: 1_000,
-            cache_read_input_tokens: 100,
-            ..TokenUsageRaw::default()
-        };
-        let cost = calculate_cost_for_usage(
-            Some("gpt-5.6-sol"),
-            short,
-            None,
-            CostMode::Calculate,
-            Some(&pricing),
-        );
-        assert!(
-            (cost - 0.53005).abs() < 1e-9,
-            "short-context cost was {cost}"
-        );
-    }
-
-    #[test]
-    fn cached_context_selects_the_long_context_tier() {
-        // The tier is chosen by the whole context the request carried, and on
-        // agents with aggressive prompt caching almost all of it is cache
-        // reads: a Grok turn re-reading megabytes of cached context with a few
-        // thousand fresh tokens is a long-context request. Judging by uncached
-        // input alone billed such turns at the short-context rate.
-        let pricing = PricingMap::load_embedded();
-
-        // grok-4.5: base $2/$6, cache read $0.3; above 200K context $4/$12/$0.6.
-        let cached_heavy = TokenUsageRaw {
-            input_tokens: 10_000,
-            output_tokens: 1_000,
-            cache_read_input_tokens: 500_000,
-            ..TokenUsageRaw::default()
-        };
-        let cost = calculate_cost_for_usage(
-            Some("grok-4.5"),
-            cached_heavy,
-            None,
-            CostMode::Calculate,
-            Some(&pricing),
-        );
-        // 0.01M * 4 + 0.001M * 12 + 0.5M * 0.6
-        assert!((cost - 0.352).abs() < 1e-9, "cached-heavy cost was {cost}");
-
-        // The same shape below the boundary stays on the base rates.
-        let short = TokenUsageRaw {
-            input_tokens: 10_000,
-            output_tokens: 1_000,
-            cache_read_input_tokens: 100_000,
-            ..TokenUsageRaw::default()
-        };
-        let cost = calculate_cost_for_usage(
-            Some("grok-4.5"),
-            short,
-            None,
-            CostMode::Calculate,
-            Some(&pricing),
-        );
-        // 0.01M * 2 + 0.001M * 6 + 0.1M * 0.3
-        assert!((cost - 0.056).abs() < 1e-9, "short-context cost was {cost}");
-    }
-
-    #[test]
-    fn parses_cache_creation_breakdown_from_usage_json() {
-        let usage = serde_json::from_str::<TokenUsageRaw>(
-            r#"{
-                "input_tokens": 1,
-                "output_tokens": 2,
-                "cache_creation_input_tokens": 300,
-                "cache_creation": {
-                    "ephemeral_5m_input_tokens": 100,
-                    "ephemeral_1h_input_tokens": 200
-                }
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(usage.cache_creation_token_count(), 300);
-    }
+/// Sums from `+0.0` so an empty total renders as `$0.00` and `0.0` in JSON.
+///
+/// Costs are added in ascending [`f64::total_cmp`] order, so the total depends only on
+/// which costs are summed, never on the order the caller yields them in.
+pub fn sum_costs(costs: impl IntoIterator<Item = f64>) -> f64 {
+    let mut costs: Vec<f64> = costs.into_iter().collect();
+    costs.sort_unstable_by(f64::total_cmp);
+    costs.into_iter().fold(0.0, |total, cost| total + cost)
 }
+
+#[cfg(test)]
+mod tests;

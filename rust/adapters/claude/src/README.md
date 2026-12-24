@@ -27,8 +27,27 @@ Sidechain entries:
 - ccusage keeps the parent entry and drops the replayed sidechain copy when at
   least one duplicate carries `isSidechain: true`. Distinct sidechain responses
   with their own message IDs are still counted.
+- Sidechain replay matching is scoped to the effective session ID and does not
+  require matching timestamps for any report.
 - This behavior fixes the overcounting reported in
   [#913](https://github.com/ccusage/ccusage/issues/913).
+- When `requestId` is missing, all reports deduplicate by message ID, effective
+  session ID, and timestamp. Repeated writes at the same timestamp still
+  collapse; distinct timestamps stay separate, except that content blocks of one
+  response collapse across timestamps because Claude Code writes one line per
+  content block. A later block belongs to an earlier one when its `parentUuid`
+  chain reaches it through non-usage lines and tool results for that response's
+  own `tool_use` blocks, and both report the same input and cache tokens. The
+  message ID's spelling plays no part. All reports keep gateway responses that
+  reuse a message ID in different sessions separate.
+- When `requestId` is present, all reports deduplicate matching message and
+  request IDs across sessions because Claude Code can copy one response into
+  multiple session transcripts.
+- Claude Agent SDK `forkSession` transcripts copy earlier entries into a new
+  session and mark each copy with `forkedFrom.sessionId` naming the parent
+  session. All reports skip a usage record whose `forkedFrom.sessionId` names
+  another session, while keeping the fork's own records and records whose
+  `forkedFrom.sessionId` names their own session.
 
 The term `session` has two meanings in this codebase:
 
@@ -41,10 +60,39 @@ Malformed JSONL lines are skipped during parsing.
 Advisor entries:
 
 - Advisor usage is stored in `message.usage.iterations` records whose type is
-  `advisor_message`.
+  `advisor_message`. AgentProgress wrappers carry the same assistant message
+  under `data.message.message`, including its advisor iterations.
 - ccusage counts each advisor record separately under the record's own model.
   The top-level usage remains attributed only to the main model, and other
   iteration types are not added again.
 - Advisor iterations do not include a precomputed `costUSD`, so `auto` and
   `calculate` modes price their tokens separately while `display` mode reports
   zero cost for them.
+
+The top-level `cache_creation_input_tokens`, when present, is the record's cache-write
+count, and the `cache_creation` split, or the summed splits of its `message`
+iterations, only says how much of that count used the 1-hour TTL; the rest counts as
+5-minute writes. Without the top-level field, the split total is the count. After
+auto-compact, Claude Code 2.1.321 copies the last assistant record into the continued
+transcript with zeroed top-level counters but the original split and iterations, so
+that copy counts nothing even after the original transcript is deleted. A real
+response never reports zero top-level counters beside `message` iterations that
+report usage, so such a record also adds no advisor entries, though its malformed
+advisor iterations are still diagnosed; while the original transcript remains, its
+advisor entries are counted once.
+
+All reports parse direct assistant records first, then AgentProgress records under
+`data.message.message`. Duplicate selection prefers main-thread usage, then the
+larger token total, then the speed tier (Fast, Standard, unspecified, in that order)
+and cache-write TTL detail, then the copy
+that recorded a `costUSD`. The priced cost never decides, so the survivor does not
+depend on `--mode` or pricing.
+
+Explicit null values in the record fields ccusage reads (`sessionId`, `requestId`,
+`version`, `costUSD`, `isApiErrorMessage`, message `id` and `model`, and usage
+`speed`, `cache_read_input_tokens` and `cache_creation_input_tokens`) reject that
+record quietly; so does such a null in an advisor iteration that is read. Missing
+optional fields remain valid. Unread members, including `cwd`, nested tool-result
+metadata and non-advisor iterations, do not impose a null contract. An advisor
+iteration that cannot be decoded for other reasons produces an invalid-data diagnostic while the
+parent usage and valid sibling iterations remain counted.

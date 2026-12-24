@@ -1,10 +1,19 @@
 {
   description = "Usage analysis tool for Claude Code";
 
+  nixConfig = {
+    extra-substituters = [ "https://ryoppippi.cachix.org" ];
+    extra-trusted-public-keys = [
+      "ryoppippi.cachix.org-1:b2LbtWNvJeL/qb1B6TYOMK+apaCps4SCbzlPRfSQIms="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # NOTE(2026-11-17): Tirith 0.4.2 rejects valid workflow bodies as incomplete (sheeki03/tirith#260). Keep the working pin until the workflow scan passes.
+    tirith-nixpkgs.url = "github:NixOS/nixpkgs/91cc1fdf6831e29b6c98768e721a72241f3d0797";
     bun2nix = {
-      url = "github:nix-community/bun2nix";
+      url = "github:nix-community/bun2nix/0456acb1b7394fc14c414b056aa889df5124943a";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
@@ -13,19 +22,16 @@
       url = "github:Kyure-A/agent-skills-nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    git-hooks = {
-      url = "github:cachix/git-hooks.nix";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
+    # NOTE(2026-12-03): Keep repo-hooks on its own nixpkgs. Its hk then matches the build on ryoppippi.cachix.org instead of compiling locally.
+    repo-hooks.url = "github:x-ryoppippi/repo-hooks.nix";
     litellm = {
-      url = "github:BerriAI/litellm";
+      url = "file+https://raw.githubusercontent.com/BerriAI/litellm/e41435e4cf422916020900f0dfde0a840b3cf8b3/model_prices_and_context_window.json";
       flake = false;
     };
     models-dev = {
       url = "github:anomalyco/models.dev";
       flake = false;
     };
-    nix-filter.url = "github:numtide/nix-filter";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -42,19 +48,21 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
 
       imports = [
         inputs.treefmt-nix.flakeModule
-        inputs.git-hooks.flakeModule
+        inputs.repo-hooks.flakeModules.default
+        ./nix/system.nix
         ./nix/agent-skills.nix
         ./nix/treefmt.nix
-        ./nix/git-hooks.nix
+        ./nix/repo-hooks.nix
         ./nix/packages.nix
+        ./nix/pnpm.nix
+        ./nix/tirith.nix
         ./nix/static-package.nix
-        ./nix/darwin-x64-package.nix
+        ./nix/darwin-package.nix
         ./nix/tests.nix
         ./nix/checks.nix
         ./nix/dev-shell.nix

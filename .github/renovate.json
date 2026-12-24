@@ -7,7 +7,8 @@
 	"automerge": true,
 	"platformAutomerge": false,
 	"branchConcurrentLimit": 0,
-	"dependencyDashboard": false,
+	"dependencyDashboard": { "enabled": false },
+	"gitIgnoredAuthors": ["114827586+autofix-ci[bot]@users.noreply.github.com"],
 	"labels": ["dependencies", "renovate"],
 	"lockFileMaintenance": {
 		"enabled": true,
@@ -15,8 +16,57 @@
 	},
 	"minimumReleaseAge": "3 days",
 	"mode": "full",
+	"customManagers": [
+		{
+			"description": "Bump the pkg-pr-new version pinned in `pnpm dlx` workflow commands.",
+			"customType": "regex",
+			"managerFilePatterns": ["/^\\.github/workflows/[^/]+\\.ya?ml$/"],
+			"matchStrings": ["pnpm dlx pkg-pr-new@(?<currentValue>[0-9][^\\s]*)"],
+			"depNameTemplate": "pkg-pr-new",
+			"datasourceTemplate": "npm"
+		}
+	],
+	"packageRules": [
+		{
+			"description": "Keep bun2nix lockfile v2/v3 support pinned until released.",
+			"matchManagers": ["nix"],
+			"matchDepNames": ["bun2nix"],
+			"enabled": false
+		},
+		{
+			"description": "Keep the working Tirith scanner pinned until workflow analysis is compatible.",
+			"matchManagers": ["nix"],
+			"matchDepNames": ["tirith-nixpkgs"],
+			"enabled": false
+		},
+		{
+			"description": "Keep schemars on the 0.x API until its schema generator is migrated deliberately.",
+			"matchPackageNames": ["schemars"],
+			"allowedVersions": "<0.9.0"
+		},
+		{
+			"description": "A nightly toolchain bump needs a rust-overlay revision that already carries it.",
+			"matchManagers": ["rust-toolchain"],
+			"matchDepTypes": ["toolchain"],
+			"enabled": false
+		},
+		{
+			"description": "The flake's nixpkgs owns the pnpm version; `nix fmt` rewrites packageManager to follow it.",
+			"matchManagers": ["npm"],
+			"matchDepTypes": ["packageManager"],
+			"matchPackageNames": ["pnpm"],
+			"enabled": false
+		},
+		{
+			"description": "remeda and zod must match the pinned models-dev input's bun.lock.",
+			"matchFileNames": ["nix/tools/models-dev-gen/package.json"],
+			"matchPackageNames": ["remeda", "zod"],
+			"enabled": false
+		}
+	],
 	"postUpdateOptions": ["pnpmDedupe"],
 	"rangeStrategy": "bump",
+	"rebaseWhen": "conflicted",
 	"vulnerabilityAlerts": {
 		"labels": ["security"]
 	}

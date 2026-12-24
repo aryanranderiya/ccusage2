@@ -1,87 +1,54 @@
-use std::{collections::HashSet, env, path::PathBuf};
+use std::path::PathBuf;
 
-use crate::Result;
+use ccusage_adapter_common::roots::{self, RootsEnv};
 
 const PRIME_AGENT_DIR_ENV: &str = "PRIME_AGENT_DIR";
 
-pub fn paths(custom_path: Option<&str>) -> Result<Vec<PathBuf>> {
-    if let Some(custom_path) = custom_path.filter(|path| !path.trim().is_empty()) {
-        return Ok(existing_path_list(custom_path));
-    }
-    if let Ok(env_paths) = env::var(PRIME_AGENT_DIR_ENV)
-        && !env_paths.trim().is_empty()
-    {
-        return Ok(existing_path_list(&env_paths));
-    }
-
-    let home =
-        crate::home::home_dir().ok_or_else(|| crate::cli_error("home directory is not set"))?;
-    let path = home.join(".prime/agent/sessions");
-    Ok(path.is_dir().then_some(path).into_iter().collect())
-}
-
-fn existing_path_list(raw: &str) -> Vec<PathBuf> {
-    let mut seen = HashSet::new();
-    raw.split(',')
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_dir() && seen.insert(path.clone()))
-        .collect()
+pub(super) fn paths(custom_path: Option<&str>) -> Vec<PathBuf> {
+    custom_path.and_then(roots::from_list).unwrap_or_else(|| {
+        roots::resolve(RootsEnv::List(PRIME_AGENT_DIR_ENV), || {
+            ccusage_core::cli::home::home_dir()
+                .map(|home| home.join(".prime/agent/sessions"))
+                .into_iter()
+                .collect()
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ccusage_test_support::{EnvVarGuard, fs_fixture};
+    use ccusage_test_support::{Environment, fs_fixture};
 
     #[test]
-    fn defaults_to_prime_agent_sessions_under_home() {
+    fn resolves_flag_then_env_then_home_default() {
         let fixture = fs_fixture!({});
-        let sessions = fixture.create_dir_all(".prime/agent/sessions");
-        let _home = EnvVarGuard::set("HOME", fixture.root());
-
-        let paths = paths(None).unwrap();
-
-        assert_eq!(paths, vec![sessions]);
+        let home = fixture.create_dir_all(".prime/agent/sessions");
+        let env = fixture.create_dir_all("env-prime");
+        let arg = fixture.create_dir_all("arg-prime");
+        let root = Some(fixture.root().into());
+        Environment::with_vars([("HOME", root.clone()), (PRIME_AGENT_DIR_ENV, None)]).run(|| {
+            assert_eq!(paths(None), vec![home]);
+        });
+        Environment::with_vars([
+            ("HOME", root),
+            (PRIME_AGENT_DIR_ENV, Some(env.clone().into())),
+        ])
+        .run(|| {
+            assert_eq!(paths(None), vec![env]);
+            assert_eq!(paths(arg.to_str()), vec![arg]);
+        });
     }
 
     #[test]
-    fn prime_agent_dir_env_overrides_default() {
+    fn missing_directory_yields_no_paths() {
         let fixture = fs_fixture!({});
-        let custom = fixture.create_dir_all("custom-prime");
-        let _guard = EnvVarGuard::set(
-            PRIME_AGENT_DIR_ENV,
-            custom.to_string_lossy().to_string(),
-        );
-
-        let paths = paths(None).unwrap();
-
-        assert_eq!(paths, vec![custom]);
-    }
-
-    #[test]
-    fn custom_path_arg_overrides_env() {
-        let fixture = fs_fixture!({});
-        let arg_dir = fixture.create_dir_all("arg-prime");
-        let _env = fixture.create_dir_all("env-prime");
-        let _guard = EnvVarGuard::set(
-            PRIME_AGENT_DIR_ENV,
-            fixture.path("env-prime").to_string_lossy().to_string(),
-        );
-
-        let paths = paths(Some(&arg_dir.to_string_lossy())).unwrap();
-
-        assert_eq!(paths, vec![arg_dir]);
-    }
-
-    #[test]
-    fn missing_dir_yields_empty() {
-        let fixture = fs_fixture!({});
-        let _home = EnvVarGuard::set("HOME", fixture.root());
-
-        let paths = paths(None).unwrap();
-
-        assert!(paths.is_empty());
+        Environment::with_vars([
+            ("HOME", Some(fixture.root().into())),
+            (PRIME_AGENT_DIR_ENV, None),
+        ])
+        .run(|| {
+            assert!(paths(None).is_empty());
+        });
     }
 }

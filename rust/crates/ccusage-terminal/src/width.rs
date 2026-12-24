@@ -1,10 +1,6 @@
 use unicode_width::UnicodeWidthChar;
 
-/// Index of the first byte after the escape sequence starting at `index`.
-///
-/// Only CSI sequences carry parameters, so a bare `\x1b` advances by one and a
-/// `\x1b[` run consumes bytes up to and including its alphabetic final byte.
-pub(crate) fn skip_ansi_escape(bytes: &[u8], index: usize) -> usize {
+fn skip_ansi_escape(bytes: &[u8], index: usize) -> usize {
     let mut index = index + 1;
     if index < bytes.len() && bytes[index] == b'[' {
         index += 1;
@@ -46,6 +42,39 @@ pub(crate) fn visible_width_max_line(value: &str) -> usize {
     value.lines().map(visible_width).max().unwrap_or_default()
 }
 
+pub(crate) fn ansi_continuation(value: &str) -> String {
+    let mut continuation = String::new();
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != 0x1b {
+            let Some(ch) = value[index..].chars().next() else {
+                break;
+            };
+            index += ch.len_utf8();
+            continue;
+        }
+        let end = skip_ansi_escape(bytes, index);
+        let escape = &value[index..end];
+        if escape.ends_with('m') {
+            if escape == "\x1b[0m" {
+                continuation.clear();
+            } else {
+                continuation.push_str(escape);
+            }
+        }
+        index = end;
+    }
+    continuation
+}
+
+pub(crate) fn ensure_ansi_reset(value: &str) -> String {
+    if !contains_ansi(value) || value.ends_with("\x1b[0m") {
+        return value.to_string();
+    }
+    format!("{value}\x1b[0m")
+}
+
 /// Shorten `value` to at most `width` display columns, marking the cut with `…`.
 ///
 /// The result never exceeds `width`, so a `width` of zero yields an empty
@@ -67,7 +96,6 @@ pub fn truncate_to_width(value: &str, width: usize) -> String {
     if visible_width(value) <= width {
         return value.to_string();
     }
-    // The ellipsis itself needs a column, so a zero budget can only stay silent.
     if width == 0 {
         return String::new();
     }
@@ -89,7 +117,6 @@ pub fn truncate_to_width(value: &str, width: usize) -> String {
             break;
         };
         let char_width = char_display_width(ch);
-        // Stop one column early so the ellipsis itself stays inside `width`.
         if current_width + char_width >= width {
             break;
         }

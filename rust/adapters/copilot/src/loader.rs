@@ -1,73 +1,165 @@
-use std::{path::Path, sync::Arc};
+use ccusage_core::cost::PriceTable;
+use ccusage_core::{
+    cost::{EntryPricing, UsageGranularity, price_entry},
+    pricing::MatchKind,
+};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use jiff::tz::TimeZone as JiffTimeZone;
 
 use super::{
-    parser::{CopilotUsageEntry, parse_otel_file},
-    paths::paths,
+    parser::{
+        CopilotSourceUsage, CopilotUsageEntry, parse_session_state_file, read_otel_calls,
+        reconcile_otel_calls,
+    },
+    paths::CopilotSourceKind,
 };
+use ccusage_adapter_common::{
+    source::LoadContext,
+    units::{UnitError, read_typed_units},
+};
+use ccusage_core::Diagnostics;
+
 use crate::{
-    LoadedEntry, Result, TokenUsageRaw, UsageEntry, UsageMessage, calculate_cost_for_usage,
-    cli::CostMode, debug_log, format_date_tz, missing_pricing_model_for_usage, parse_tz,
-    read_files_parallel,
+    LoadedEntry, Result, TimestampMs, TokenUsageRaw, cli::CostMode, date_at, stored_cost_for_mode,
 };
 
-pub fn load_entries(
-    shared: &crate::cli::SharedArgs,
-    pricing: &crate::PricingMap,
-) -> Result<Vec<LoadedEntry>> {
-    crate::progress::track_usage_load(
-        crate::progress::UsageLoadAgent("GitHub Copilot CLI"),
-        shared.json,
-        || load_entries_inner(shared, pricing),
-    )
-}
+mod credits;
+mod reconcile;
 
-fn load_entries_inner(
-    shared: &crate::cli::SharedArgs,
-    pricing: &crate::PricingMap,
-) -> Result<Vec<LoadedEntry>> {
-    let tz = parse_tz(shared.timezone.as_deref());
-    let files = paths()?;
-    // Read OTEL files in parallel; entries keep their original file order before
-    // the stable sort, so output is identical to the sequential read.
-    let loaded = read_files_parallel(&files, shared.single_thread, |path| {
-        read_otel_file(path, tz.as_ref(), shared.mode, pricing).unwrap_or_else(|error| {
-            debug_log(
-                shared,
-                format!(
-                    "Failed to read Copilot OTEL file {}: {error}",
-                    path.display()
-                ),
-            );
-            Vec::new()
-        })
+use credits::{credit_gap_entries, receipt_ledgers};
+use reconcile::{
+    deduplicate_usage_records, otel_call_timestamps, reconcile_session_state_entries,
+    recorded_otel_calls,
+};
+
+pub(crate) fn load_entries_for_context(cx: &LoadContext<'_>) -> Result<Vec<LoadedEntry>> {
+    let shared = cx.shared;
+    let pricing = cx.pricing.table(cx.shared.mode);
+    let tz = cx.window.timezone();
+    let sources = super::paths::paths(cx.diagnostics)?;
+    let parsed = read_typed_units(&sources, shared.single_thread, cx.diagnostics, |source| {
+        read_source_file(&source.path, source.kind, cx.diagnostics)
     });
-    let mut entries = Vec::new();
-    for file_entries in loaded {
-        entries.extend(file_entries);
+    let mut otel_calls = Vec::new();
+    let mut session_state_entries = Vec::new();
+    let mut usage_records = Vec::new();
+    let mut credit_snapshots = Vec::new();
+    for (source, file_usage) in sources.iter().map(|source| source.kind).zip(parsed) {
+        let Some(file_usage) = file_usage else {
+            continue;
+        };
+        match source {
+            CopilotSourceKind::Otel => otel_calls.extend(file_usage.otel_calls),
+            CopilotSourceKind::SessionState => {
+                session_state_entries.extend(file_usage.entries);
+                usage_records.extend(file_usage.usage_records);
+                credit_snapshots.extend(file_usage.credit_snapshots);
+            }
+        }
     }
-    entries.sort_by_key(|entry| entry.timestamp);
+    let otel_entries = reconcile_otel_calls(otel_calls);
+    let (since_millis, until_millis) = cx.window.bounds_ms();
+    let session_state = reconcile_session_state_entries(
+        session_state_entries,
+        &otel_call_timestamps(&otel_entries),
+        since_millis,
+        until_millis,
+    );
+    let otel_after = session_state
+        .otel_after
+        .iter()
+        .map(|((session_id, model), cutoff)| ((session_id.as_str(), model.as_str()), cutoff))
+        .collect::<HashMap<_, _>>();
+    let survives_shutdown = |entry: &CopilotUsageEntry, in_report| {
+        otel_after
+            .get(&(entry.session_id.as_str(), entry.model.as_str()))
+            .and_then(|cutoff| {
+                if in_report {
+                    cutoff.visible
+                } else {
+                    cutoff.full
+                }
+            })
+            .is_none_or(|after| entry.timestamp > after)
+    };
+    let usage_records = deduplicate_usage_records(usage_records);
+    let matches = recorded_otel_calls(&otel_entries, &usage_records);
+    let credit_gaps = if credit_snapshots
+        .iter()
+        .any(|snapshot| !snapshot.is_shutdown)
+    {
+        let uncovered = otel_entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| {
+                survives_shutdown(entry, false) && matches.get(index) != Some(&true)
+            })
+            .fold(
+                HashMap::<&str, TimestampMs>::new(),
+                |mut earliest, (_, entry)| {
+                    earliest
+                        .entry(entry.session_id.as_str())
+                        .and_modify(|timestamp| *timestamp = (*timestamp).min(entry.timestamp))
+                        .or_insert(entry.timestamp);
+                    earliest
+                },
+            );
+        let receipts = receipt_ledgers(&credit_snapshots, &usage_records);
+        credit_gap_entries(
+            credit_snapshots,
+            &session_state.attributed_nano_aiu,
+            &uncovered,
+            &receipts,
+            since_millis,
+            until_millis,
+        )
+    } else {
+        Vec::new()
+    };
+    let visible_otel = otel_entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            (survives_shutdown(&entry, true) && !matches.contains_key(&index)).then_some(entry)
+        });
+
+    let mut entries = session_state
+        .entries
+        .into_iter()
+        .chain(usage_records.into_iter().map(|record| record.entry))
+        .chain(visible_otel)
+        .chain(credit_gaps)
+        .map(|entry| usage_entry_to_loaded(entry, tz, shared.mode, pricing))
+        .collect::<Vec<_>>();
+    LoadedEntry::sort_by_timestamp(&mut entries);
     Ok(entries)
 }
 
-fn read_otel_file(
+fn read_source_file(
     path: &Path,
-    tz: Option<&JiffTimeZone>,
-    mode: CostMode,
-    pricing: &crate::PricingMap,
-) -> Result<Vec<LoadedEntry>> {
-    Ok(parse_otel_file(path)?
-        .into_iter()
-        .map(|entry| usage_entry_to_loaded(entry, tz, mode, pricing))
-        .collect())
+    kind: CopilotSourceKind,
+    diagnostics: &Diagnostics,
+) -> std::result::Result<CopilotSourceUsage, UnitError> {
+    match kind {
+        CopilotSourceKind::Otel => Ok(CopilotSourceUsage {
+            otel_calls: Some(read_otel_calls(path, diagnostics)?),
+            ..CopilotSourceUsage::default()
+        }),
+        CopilotSourceKind::SessionState => parse_session_state_file(path, diagnostics),
+    }
+}
+
+// NOTE(2026-10-10, #1824): One AIU is one GitHub AI credit worth USD 0.01. A nano-AIU is a billionth of that credit.
+fn nano_aiu_to_usd(nano_aiu: u64) -> f64 {
+    nano_aiu as f64 / 1e11
 }
 
 fn usage_entry_to_loaded(
     entry: CopilotUsageEntry,
-    tz: Option<&JiffTimeZone>,
+    tz: &JiffTimeZone,
     mode: CostMode,
-    pricing: &crate::PricingMap,
+    pricing: PriceTable<'_>,
 ) -> LoadedEntry {
     let usage = TokenUsageRaw {
         input_tokens: entry.input_tokens,
@@ -77,238 +169,60 @@ fn usage_entry_to_loaded(
         speed: None,
         cache_creation: None,
     };
-    let cost_usage = TokenUsageRaw {
-        output_tokens: entry.output_tokens + entry.reasoning_output_tokens,
-        cache_creation: None,
-        ..usage
+    let cost_usd = entry.nano_aiu.map(nano_aiu_to_usd);
+    let reasoning_tokens = entry.reasoning_output_tokens.min(entry.extra_total_tokens);
+    let logged = entry.logged_model.as_deref().unwrap_or(&entry.model);
+    let model = (entry.model.as_str(), MatchKind::Fuzzy);
+    let with_logged = [(logged, MatchKind::Exact), model];
+    let candidates: &[(_, _)] = if entry.logged_model.is_some() {
+        &with_logged
+    } else {
+        std::slice::from_ref(&model)
     };
-    let data = UsageEntry {
-        session_id: Some(entry.session_id.clone()),
-        timestamp: entry.timestamp_text,
-        version: None,
-        message: UsageMessage {
+    let priced = price_entry(
+        EntryPricing {
+            // NOTE(2026-11-20, #2365): Shutdown intervals total several calls and record no per-call split. Only an entry that is exactly one call can select the long-context tier.
+            granularity: if entry.request_count == 1 {
+                UsageGranularity::Request
+            } else {
+                UsageGranularity::Aggregate
+            },
             usage,
-            model: Some(entry.model.clone()),
-            id: Some(entry.dedup_key),
+            reasoning_tokens,
+            reported_model: Some(&entry.model),
+            candidates,
+            stored_cost: cost_usd,
+            timestamp: Some(entry.timestamp),
         },
-        cost_usd: None,
-        request_id: None,
-        is_api_error_message: None,
-        is_sidechain: None,
-    };
-    let cost = calculate_cost_for_usage(Some(&entry.model), cost_usage, None, mode, Some(pricing));
-    let missing_pricing_model =
-        missing_pricing_model_for_usage(Some(&entry.model), cost_usage, None, mode, Some(pricing));
+        pricing,
+    );
+    let cost = priced.cost;
+    let estimated_pricing = priced.estimated;
+    let missing_pricing_model = priced
+        .missing_pricing
+        .then(|| crate::model_aliases::resolve_model_name(&entry.model).into_owned());
+    let stored_cost = stored_cost_for_mode(cost_usd, mode);
     LoadedEntry {
-        date: format_date_tz(entry.timestamp, tz),
+        date: date_at(entry.timestamp, tz),
         timestamp: entry.timestamp,
         project: Arc::from("copilot"),
         session_id: Arc::from(entry.session_id),
         project_path: Arc::from("GitHub Copilot CLI"),
         cost,
-        extra_total_tokens: entry.reasoning_output_tokens,
+        extra_total_tokens: entry.extra_total_tokens,
         credits: None,
-        message_count: None,
+        message_count: (entry.request_count > 0).then_some(entry.request_count),
         model: Some(entry.model),
-        data,
+        usage,
+        message_id: Some(entry.dedup_key),
+        version: None,
+        recorded_cost: cost_usd,
         usage_limit_reset_time: None,
         missing_pricing_model,
+        estimated_pricing,
+        stored_cost,
     }
 }
 
 #[cfg(test)]
-use super::report::{report_from_rows, summarize_entries};
-
-#[cfg(test)]
-mod tests {
-    use ccusage_test_support::fs_fixture;
-    use serde_json::json;
-
-    use super::super::parser::parse_otel_file;
-    use super::*;
-    use crate::cli::AgentReportKind;
-
-    #[test]
-    fn parses_copilot_chat_spans() {
-        let fixture = fs_fixture!({
-            "copilot.jsonl": [
-                json!({ "type": "metric", "name": "gen_ai.client.token.usage" }).to_string(),
-                json!({
-                    "type": "span",
-                    "traceId": "trace-1",
-                    "spanId": "span-1",
-                    "name": "chat claude-sonnet-4",
-                    "endTime": [1_775_934_264_u64, 967_317_833_u64],
-                    "attributes": {
-                        "gen_ai.operation.name": "chat",
-                        "gen_ai.request.model": "claude-sonnet-4",
-                        "gen_ai.response.model": "claude-sonnet-4",
-                        "gen_ai.conversation.id": "conv-1",
-                        "gen_ai.usage.input_tokens": 19_452,
-                        "gen_ai.usage.output_tokens": 281,
-                        "gen_ai.usage.cache_read.input_tokens": 123,
-                        "gen_ai.usage.cache_creation.input_tokens": 25,
-                        "gen_ai.usage.reasoning.output_tokens": 128,
-                    },
-                })
-                .to_string(),
-            ]
-            .join("\n"),
-        });
-        let file = fixture.path("copilot.jsonl");
-
-        let entries = parse_otel_file(&file).unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].timestamp_text, "2026-04-11T19:04:24.967Z");
-        assert_eq!(entries[0].session_id, "conv-1");
-        assert_eq!(entries[0].model, "claude-sonnet-4");
-        assert_eq!(entries[0].input_tokens, 19_329);
-        assert_eq!(entries[0].output_tokens, 281);
-        assert_eq!(entries[0].cache_creation_tokens, 25);
-        assert_eq!(entries[0].cache_read_tokens, 123);
-        assert_eq!(entries[0].reasoning_output_tokens, 128);
-        assert_eq!(entries[0].dedup_key, "trace-1:span-1");
-    }
-
-    #[test]
-    fn suppresses_lower_priority_records_for_same_response() {
-        let fixture = fs_fixture!({
-            "copilot.jsonl": [
-                json!({
-                    "type": "span",
-                    "traceId": "trace-dupe",
-                    "spanId": "agent-1",
-                    "name": "invoke_agent GitHub Copilot Chat",
-                    "attributes": {
-                        "gen_ai.operation.name": "invoke_agent",
-                        "gen_ai.response.model": "gpt-5.4-mini",
-                        "gen_ai.conversation.id": "conv-dupe",
-                        "gen_ai.response.id": "resp-dupe",
-                        "gen_ai.usage.input_tokens": 100,
-                        "gen_ai.usage.output_tokens": 30,
-                    },
-                })
-                .to_string(),
-                json!({
-                    "hrTime": [1_775_934_263_u64, 0_u64],
-                    "attributes": {
-                        "event.name": "gen_ai.client.inference.operation.details",
-                        "gen_ai.response.model": "gpt-5.4-mini",
-                        "gen_ai.response.id": "resp-dupe",
-                        "gen_ai.usage.input_tokens": 80,
-                        "gen_ai.usage.output_tokens": 20,
-                    },
-                    "_body": "GenAI inference: gpt-5.4-mini",
-                })
-                .to_string(),
-                json!({
-                    "type": "span",
-                    "traceId": "trace-dupe",
-                    "spanId": "chat-1",
-                    "name": "chat gpt-5.4-mini",
-                    "attributes": {
-                        "gen_ai.operation.name": "chat",
-                        "gen_ai.response.model": "gpt-5.4-mini",
-                        "gen_ai.conversation.id": "conv-dupe",
-                        "gen_ai.response.id": "resp-dupe",
-                        "gen_ai.usage.input_tokens": 60,
-                        "gen_ai.usage.output_tokens": 10,
-                    },
-                })
-                .to_string(),
-            ]
-            .join("\n"),
-        });
-        let file = fixture.path("copilot.jsonl");
-
-        let entries = parse_otel_file(&file).unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].dedup_key, "trace-dupe:chat-1");
-        assert_eq!(entries[0].input_tokens, 60);
-        assert_eq!(entries[0].output_tokens, 10);
-    }
-
-    #[test]
-    fn includes_reasoning_tokens_in_total_tokens() {
-        let fixture = fs_fixture!({
-            "copilot.jsonl":
-            format!(
-                "{}\n",
-                json!({
-                    "type": "span",
-                    "traceId": "trace-1",
-                    "spanId": "span-1",
-                    "name": "chat test-model",
-                    "endTime": [1_775_934_264_u64, 0_u64],
-                    "attributes": {
-                        "gen_ai.operation.name": "chat",
-                        "gen_ai.response.model": "test-model",
-                        "gen_ai.conversation.id": "conv-1",
-                        "gen_ai.usage.input_tokens": 100,
-                        "gen_ai.usage.output_tokens": 50,
-                        "gen_ai.usage.cache_read.input_tokens": 10,
-                        "gen_ai.usage.cache_creation.input_tokens": 20,
-                        "gen_ai.usage.reasoning.output_tokens": 5,
-                    },
-                })
-            ),
-        });
-        let file = fixture.path("copilot.jsonl");
-        let mut pricing = crate::PricingMap::default();
-        pricing.load_json(
-            r#"{"test-model":{"input_cost_per_token":1,"output_cost_per_token":2,"cache_creation_input_token_cost":3,"cache_read_input_token_cost":4}}"#,
-        );
-
-        let loaded = read_otel_file(&file, None, CostMode::Auto, &pricing).unwrap();
-        let rows = summarize_entries(&loaded, AgentReportKind::Daily).unwrap();
-        let report = report_from_rows(&rows, AgentReportKind::Daily);
-
-        assert_eq!(report["daily"][0]["inputTokens"], 90);
-        assert_eq!(report["daily"][0]["outputTokens"], 50);
-        assert_eq!(report["daily"][0]["totalTokens"], 175);
-        assert_eq!(report["daily"][0]["totalCost"], 300.0);
-        assert_eq!(
-            report["daily"][0]["modelBreakdowns"],
-            json!([{
-                "modelName": "test-model",
-                "inputTokens": 90,
-                "outputTokens": 50,
-                "cacheCreationTokens": 20,
-                "cacheReadTokens": 10,
-                "cost": 300.0
-            }])
-        );
-    }
-
-    #[test]
-    fn falls_back_to_total_tokens_when_copilot_parts_are_missing() {
-        let fixture = fs_fixture!({
-            "copilot.jsonl":
-            format!(
-                "{}\n",
-                json!({
-                    "type": "span",
-                    "traceId": "trace-1",
-                    "spanId": "span-1",
-                    "name": "chat test-model",
-                    "endTime": [1_775_934_264_u64, 0_u64],
-                    "attributes": {
-                        "gen_ai.operation.name": "chat",
-                        "gen_ai.response.model": "test-model",
-                        "gen_ai.conversation.id": "conv-1",
-                        "gen_ai.usage.total_tokens": 567,
-                    },
-                })
-            ),
-        });
-        let file = fixture.path("copilot.jsonl");
-
-        let entries = parse_otel_file(&file).unwrap();
-
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].output_tokens, 567);
-        assert_eq!(entries[0].reasoning_output_tokens, 0);
-    }
-}
+mod tests;

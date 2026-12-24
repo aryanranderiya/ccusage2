@@ -1,38 +1,29 @@
-# hawk, a workspace-aware Cargo lint for unnecessary Rust visibility.
-#
-# The upstream release is used rather than a source build because hawk links
-# against `rustc_private` and would otherwise need the `rustc-dev` component and
-# `RUSTC_BOOTSTRAP=1`. A prebuilt binary carries the same constraint in a simpler
-# form: it only runs on the compiler it was built against, which is why
-# rust-toolchain.toml pins the version in `supportedRustChannel` below.
 {
   fetchurl,
   lib,
   stdenv,
   stdenvNoCC,
   autoPatchelfHook,
-  rustToolchain,
+  makeWrapper,
+  rust-bin,
+  frontendRustflags,
 }:
 let
-  version = "0.1.10";
-  supportedRustChannel = "1.97.1";
-  # sha256 values come from the `.sha256` file published beside each archive.
+  version = "0.1.18";
+  # NOTE(2026-11-25, #2119): Hawk links rustc_private. Its archive needs the exact stable Rust it was built against, not the workspace's nightly.
+  rustToolchain = rust-bin.stable."1.100.0".minimal;
   archives = {
     aarch64-darwin = {
       target = "aarch64-apple-darwin";
-      hash = "sha256-Ie8mN4WMH5KncdCacAtOl3r6fO8/qjxSzkgyK4noHCM=";
-    };
-    x86_64-darwin = {
-      target = "x86_64-apple-darwin";
-      hash = "sha256-zMvrswFj/XKHMprRhGzsuAoUs8lqp2agLmhJwuynizE=";
+      hash = "sha256-lrqfFQOhlOuHE/AG3yhugqCSmfP9c+su/5jMPODUzYI=";
     };
     aarch64-linux = {
       target = "aarch64-unknown-linux-gnu";
-      hash = "sha256-jsuPCOKgktU3DMsZleR5d/akV/rxI3zOdhmvV1YPe3I=";
+      hash = "sha256-sHjCULP3QrEQupwskGQI3RmNCKSn6AXszFuDtvoKHSI=";
     };
     x86_64-linux = {
       target = "x86_64-unknown-linux-gnu";
-      hash = "sha256-9uwbGG0oZMQv86Atcwl0Nzy1x7ULl6BpFdgQ2cIcsjg=";
+      hash = "sha256-hOK2WoVx0KqoT+H+oVSr2/iO//9k5ZqJCr+x1VSteKE=";
     };
   };
   archive =
@@ -48,19 +39,12 @@ stdenvNoCC.mkDerivation {
     inherit (archive) hash;
   };
 
-  # The archive holds a single cargo-hawk-<target>/ directory.
   sourceRoot = "cargo-hawk-${archive.target}";
 
-  # The prebuilt Linux archives are ordinary glibc binaries, so they need the loader
-  # and rpath fixups; the Darwin ones resolve through @rpath as shipped.
-  nativeBuildInputs = lib.optionals stdenv.hostPlatform.isLinux [ autoPatchelfHook ];
-  # cargo-hawk-driver has a hard dependency on the compiler's librustc_driver, which
-  # is the concrete form of "only runs on the toolchain it was built against". The
-  # pinned toolchain carries the matching file because rust-overlay repackages the
-  # same upstream release, so it belongs in buildInputs rather than
-  # runtimeDependencies: the latter is written into the RUNPATH but is not part of
-  # the library set auto-patchelf resolves against, so the dependency is reported
-  # unsatisfied even once the path is on the RUNPATH.
+  nativeBuildInputs = [
+    makeWrapper
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isLinux [ autoPatchelfHook ];
   buildInputs = lib.optionals stdenv.hostPlatform.isLinux [
     stdenv.cc.cc.lib
     rustToolchain
@@ -69,13 +53,30 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p "$out/bin"
-    # cargo-hawk execs cargo-hawk-driver from its own directory, so both have to
-    # land together.
-    install -m555 cargo-hawk cargo-hawk-driver "$out/bin/"
+    install -m555 cargo-hawk cargo-hawk-driver cargo-hawk-rustdoc "$out/bin/"
+    ${lib.optionalString stdenv.hostPlatform.isDarwin ''
+      mkdir -p "$out/libexec/hawk-tools"
+      for tool in cc c++ clang clang++; do
+        makeWrapper "${stdenv.cc}/bin/$tool" "$out/libexec/hawk-tools/$tool" \
+          --unset DYLD_LIBRARY_PATH --unset DYLD_FALLBACK_LIBRARY_PATH
+      done
+      for tool in ar ranlib; do
+        makeWrapper "${stdenv.cc.bintools}/bin/$tool" "$out/libexec/hawk-tools/$tool" \
+          --unset DYLD_LIBRARY_PATH --unset DYLD_FALLBACK_LIBRARY_PATH
+      done
+    ''}
+    # NOTE(2026-11-25): Stable rustc rejects the nightly-only frontend flags. Cargo prefers RUSTFLAGS over build.rustflags, so the wrapper always exports RUSTFLAGS without them.
+    wrapProgram "$out/bin/cargo-hawk" \
+      ${lib.optionalString stdenv.hostPlatform.isDarwin ''--prefix PATH : "$out/libexec/hawk-tools" ''}\
+      --prefix PATH : ${rustToolchain}/bin \
+      --set CARGO ${rustToolchain}/bin/cargo \
+      --set RUSTC ${rustToolchain}/bin/rustc \
+      --set RUSTDOC ${rustToolchain}/bin/rustdoc \
+      --run ${lib.escapeShellArg ''export RUSTFLAGS="''${RUSTFLAGS//${frontendRustflags}/}"''}
     runHook postInstall
   '';
 
-  passthru = { inherit supportedRustChannel; };
+  passthru = { inherit rustToolchain; };
 
   meta = {
     description = "Workspace-aware Cargo lint for unnecessary public Rust APIs";

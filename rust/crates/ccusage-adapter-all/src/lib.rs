@@ -1,102 +1,102 @@
-use std::io::IsTerminal;
-
 mod loader;
 mod report;
+mod sources;
+mod sync_rows;
 mod types;
 
-use ccusage_adapter_codex::CodexGroup;
-#[cfg(test)]
-use ccusage_adapter_codex::CodexModelUsage;
-use ccusage_adapter_common::filter_loaded_entries_by_date;
-use ccusage_core::*;
-
-mod adapter {
-    pub use ccusage_adapter_amp as amp;
-    pub use ccusage_adapter_claude as claude;
-    pub use ccusage_adapter_codebuff as codebuff;
-    pub use ccusage_adapter_codex as codex;
-    pub use ccusage_adapter_copilot as copilot;
-    pub use ccusage_adapter_droid as droid;
-    pub use ccusage_adapter_fx as fx;
-    pub use ccusage_adapter_gemini as gemini;
-    pub use ccusage_adapter_goose as goose;
-    pub use ccusage_adapter_grok as grok;
-    pub use ccusage_adapter_hermes as hermes;
-    pub use ccusage_adapter_kilo as kilo;
-    pub use ccusage_adapter_kimi as kimi;
-    pub use ccusage_adapter_openclaw as openclaw;
-    pub use ccusage_adapter_opencode as opencode;
-    pub use ccusage_adapter_pi as pi;
-    pub use ccusage_adapter_prime as prime;
-    pub use ccusage_adapter_qwen as qwen;
-}
-
-use crate::{
-    Result,
-    cli::{AgentCommandArgs, AgentReportKind, SharedArgs},
-    print_json_or_jq, wants_json,
+use ccusage_cli::{AgentCommand, StandardAgent};
+use ccusage_core::{
+    Color, ColumnKind, Diagnostics, LoadedEntry, ModelBreakdown, PricingMap, Result, SimpleTable,
+    Skip, SkipKind, Totals, TotalsRow, USAGE_COMPACT_WIDTH_THRESHOLD, attach_estimated_models,
+    attach_unpriced_models, cli, cli_error, color, fast, first_column,
+    format_breakdown_model_label, format_currency, format_models_multiline, format_number,
+    json_float, log_level, output, print_box_title, print_estimated_pricing_notes_for_models,
+    print_json_or_jq, print_missing_pricing_warnings_for_models, progress,
+    should_use_compact_layout, terminal_style, terminal_width, wants_json,
 };
 
-/// One flattened daily usage cell: a single date, agent, and model with its
-/// token and cost totals. The sync feature aggregates every loaded source
-/// into these rows so per-machine snapshots stay small and mergeable.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SyncUsageRow {
-    pub date: String,
-    pub agent: String,
-    pub model: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_creation_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cost: f64,
+mod adapter {
+    pub(crate) use ccusage_adapter_amp as amp;
+    pub(crate) use ccusage_adapter_antigravity as antigravity;
+    pub(crate) use ccusage_adapter_claude as claude;
+    pub(crate) use ccusage_adapter_cline as cline;
+    pub(crate) use ccusage_adapter_codebuff as codebuff;
+    pub(crate) use ccusage_adapter_codex as codex;
+    pub(crate) use ccusage_adapter_copilot as copilot;
+    pub(crate) use ccusage_adapter_droid as droid;
+    pub(crate) use ccusage_adapter_dsh as dsh;
+    pub(crate) use ccusage_adapter_fx as fx;
+    pub(crate) use ccusage_adapter_gemini as gemini;
+    pub(crate) use ccusage_adapter_goose as goose;
+    pub(crate) use ccusage_adapter_grok as grok;
+    pub(crate) use ccusage_adapter_hermes as hermes;
+    pub(crate) use ccusage_adapter_kilo as kilo;
+    pub(crate) use ccusage_adapter_kimi as kimi;
+    pub(crate) use ccusage_adapter_openclaw as openclaw;
+    pub(crate) use ccusage_adapter_opencode as opencode;
+    pub(crate) use ccusage_adapter_pi as pi;
+    pub(crate) use ccusage_adapter_prime as prime;
+    pub(crate) use ccusage_adapter_qwen as qwen;
+    pub(crate) use ccusage_adapter_zcode as zcode;
 }
 
-/// Loads every detected agent source and flattens the daily report into
-/// per-date/per-agent/per-model rows. Cost semantics match the daily report
-/// (auto mode: embedded display cost when present, otherwise priced).
-pub fn collect_sync_rows(shared: &SharedArgs) -> Result<Vec<SyncUsageRow>> {
-    
-    let result = loader::load_rows(AgentReportKind::Daily, shared)?;
-    let mut rows = Vec::new();
-    for row in &result.rows {
-        let Some(breakdowns) = row.agent_breakdowns.as_ref() else {
-            continue;
-        };
-        for agent in breakdowns {
-            for model in &agent.model_breakdowns {
-                if model.input_tokens
-                    + model.output_tokens
-                    + model.cache_creation_tokens
-                    + model.cache_read_tokens
-                    + model.extra_total_tokens
-                    == 0
-                {
-                    continue;
-                }
-                rows.push(SyncUsageRow {
-                    date: row.period.clone(),
-                    agent: agent.agent.to_string(),
-                    model: model.model_name.clone(),
-                    input_tokens: model.input_tokens,
-                    output_tokens: model.output_tokens,
-                    cache_creation_tokens: model.cache_creation_tokens,
-                    cache_read_tokens: model.cache_read_tokens,
-                    cost: model.cost,
-                });
-            }
+pub use sync_rows::{SyncUsageRow, collect_sync_rows};
+
+use crate::cli::{AgentCommandArgs, AgentReportKind};
+
+pub fn runner(agent: StandardAgent, command: AgentCommand) -> Result<()> {
+    match (agent, command) {
+        (StandardAgent::Codex, AgentCommand::Statusline(args)) => {
+            adapter::codex::run_statusline(args)
         }
+        (agent, AgentCommand::Statusline(_)) => Err(cli_error(format!(
+            "The statusline runner is unavailable for {}.",
+            agent.spec().name
+        ))),
+        (agent, AgentCommand::Report(args)) => report_runner(agent)(args),
     }
-    Ok(rows)
+}
+
+fn report_runner(agent: StandardAgent) -> fn(AgentCommandArgs) -> Result<()> {
+    match agent {
+        StandardAgent::Codex => adapter::codex::run,
+        StandardAgent::Amp => adapter::amp::run,
+        StandardAgent::Droid => adapter::droid::run,
+        StandardAgent::Codebuff => adapter::codebuff::run,
+        StandardAgent::Hermes => adapter::hermes::run,
+        StandardAgent::Pi => adapter::pi::run,
+        StandardAgent::Goose => adapter::goose::run,
+        StandardAgent::Kilo => adapter::kilo::run,
+        StandardAgent::Copilot => adapter::copilot::run,
+        StandardAgent::Gemini => adapter::gemini::run,
+        StandardAgent::Antigravity => adapter::antigravity::run,
+        StandardAgent::Kimi => adapter::kimi::run,
+        StandardAgent::Qwen => adapter::qwen::run,
+        StandardAgent::OpenClaw => adapter::openclaw::run,
+        StandardAgent::Grok => adapter::grok::run,
+        StandardAgent::ZCode => adapter::zcode::run,
+        StandardAgent::Cline => adapter::cline::run,
+        StandardAgent::Dsh => adapter::dsh::run,
+        StandardAgent::Fx => adapter::fx::run,
+        StandardAgent::Prime => adapter::prime::run,
+        StandardAgent::OpenCode => run_opencode,
+    }
 }
 
 pub fn run(args: AgentCommandArgs) -> Result<()> {
     let kind = args.kind;
     let shared = args.shared;
+    let sources = args.sources;
     let include_agents = args.by_agent;
+    let start_of_week = args.start_of_week;
+    let note = sources
+        .get("claude")
+        .is_some_and(|source| source.options.claude_project.is_some())
+        .then_some("The project filter applies only to Claude Code usage.");
     if let Some(sections) = args.sections {
         let sections = requested_sections(kind, sections);
-        let result = loader::load_sections(&sections, &shared)?;
+        let result = loader::load_sections(&sections, &shared, &sources, start_of_week)?;
+        emit_diagnostics(&result.diagnostics, &shared, &sources);
         if wants_json(&shared) {
             return report::print_sections_report_json(
                 &result.sections,
@@ -104,6 +104,7 @@ pub fn run(args: AgentCommandArgs) -> Result<()> {
                 include_agents,
                 shared.jq.as_deref(),
                 shared.no_cost,
+                note,
             );
         }
         for (section_kind, rows) in &result.sections {
@@ -114,29 +115,64 @@ pub fn run(args: AgentCommandArgs) -> Result<()> {
                 result.detected_agents_for(*section_kind),
             )?;
         }
-        return Ok(());
+    } else {
+        let result = loader::load_rows(kind, &shared, &sources, start_of_week)?;
+        emit_diagnostics(&result.diagnostics, &shared, &sources);
+        if wants_json(&shared) {
+            let mut output = report::report_json_with_agents(&result.rows, kind, include_agents);
+            if let Some(note) = note {
+                output["notes"] = serde_json::json!([note]);
+            }
+            return print_json_or_jq(output, shared.jq.as_deref(), shared.no_cost);
+        }
+        // Pipes, scripts and --breakdown keep the full tables.
+        let grouped = kind == AgentReportKind::Daily
+            && !shared.breakdown
+            && !shared.no_cost
+            && (ccusage_core::stdout_is_terminal()
+                || cli::environment::Environment::current()
+                    .var_os("CCUSAGE_FORCE_SUMMARY")
+                    .is_some());
+        if grouped {
+            report::print_summary_view(&result.rows, kind, &shared, &result.detected_agents)?;
+        } else {
+            report::print_table(&result.rows, kind, &shared, &result.detected_agents)?;
+        }
     }
-    let result = loader::load_rows(kind, &shared)?;
-    if wants_json(&shared) {
-        let output = report::report_json_with_agents(&result.rows, kind, include_agents);
-        return print_json_or_jq(output, shared.jq.as_deref(), shared.no_cost);
+    if let Some(note) = note {
+        ccusage_core::errln!("INFO  {note}");
     }
-    // Interactive terminals get the grouped summary view by default; pipes,
-    // scripts, --breakdown, and section lists keep the full tables.
-    let interactive = !shared.breakdown
-        && args.sections.is_none()
-        && matches!(kind, AgentReportKind::Daily)
-        && (std::io::stdout().is_terminal()
-            || std::env::var_os("CCUSAGE_FORCE_SUMMARY").is_some());
-    if interactive {
-        return report::print_summary_view(
-            &result.rows,
-            kind,
-            &shared,
-            &result.detected_agents,
+    Ok(())
+}
+
+fn run_opencode(args: AgentCommandArgs) -> Result<()> {
+    let (entries, claude_diagnostics) = loader::load_opencode_entries(
+        &args.shared,
+        args.kind,
+        args.include_claude_agent,
+        args.sources.get("claude"),
+    )?;
+    if let Some(diagnostics) = claude_diagnostics {
+        diagnostics.emit(
+            args.sources
+                .get("claude")
+                .map_or(args.shared.debug, |source| source.shared.debug),
         );
     }
-    report::print_table(&result.rows, kind, &shared, &result.detected_agents)
+    adapter::opencode::print_report(&args, entries)
+}
+
+fn emit_diagnostics(
+    diagnostics: &[Diagnostics],
+    shared: &cli::SharedArgs,
+    sources: &std::collections::BTreeMap<String, cli::SourceArgs>,
+) {
+    for diagnostics in diagnostics {
+        let shared = sources
+            .get(diagnostics.source())
+            .map_or(shared, |source| &source.shared);
+        diagnostics.emit(shared.debug);
+    }
 }
 
 fn requested_sections(
@@ -156,16 +192,6 @@ fn requested_sections(
     }
     requested
 }
-
-#[cfg(test)]
-use loader::{aggregate_rows, codex_group_row, load_agent_rows_parallel, load_rows, load_sections};
-#[cfg(test)]
-use report::{
-    all_report_title, all_table_columns, all_table_row, report_json, report_json_with_agents,
-    sections_report_json,
-};
-#[cfg(test)]
-use types::{AgentLoadSpec, AgentRows, AllRow};
 
 #[cfg(test)]
 mod tests;

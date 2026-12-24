@@ -1,16 +1,12 @@
 { inputs, lib, ... }:
-let
-  root = ./..;
-in
 {
   perSystem =
-    { system, ... }:
+    { pkgs, ... }:
     let
-      pkgs = import inputs.nixpkgs { inherit system; };
       agentLib = inputs.agent-skills.lib.agent-skills;
-      localSkills = inputs.nix-filter {
-        inherit root;
-        include = [ ".agents/skills" ];
+      localSkills = lib.fileset.toSource {
+        root = ./..;
+        fileset = ../.agents/skills;
       };
       sources = {
         local = {
@@ -37,13 +33,15 @@ in
           structure = "link";
         };
       };
-      installLocal = agentLib.mkLocalInstallScript {
-        inherit pkgs bundle;
-        targets = localTargets;
-      };
+      installLocalHook = lib.removeSuffix "\n" (
+        agentLib.mkShellHook {
+          inherit pkgs bundle;
+          targets = localTargets;
+          quiet = true;
+        }
+      );
       syncAgentSkills = pkgs.writeShellApplication {
         name = "sync-agent-skills";
-        runtimeInputs = [ installLocal ];
         text = ''
           root="''${AGENT_SKILLS_ROOT:-$PWD}"
           target="$root/.claude/skills"
@@ -52,7 +50,7 @@ in
             echo "Remove it before syncing Nix-managed agent skills." >&2
             exit 1
           fi
-          exec skills-install-local "$@"
+          ${installLocalHook} "$@"
         '';
       };
     in

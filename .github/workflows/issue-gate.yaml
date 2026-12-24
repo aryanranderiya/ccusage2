@@ -4,119 +4,298 @@ on:
   issues:
     types:
       - opened
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Existing open issue to triage
+        required: true
+        type: number
+      force_implementation:
+        description: Attempt implementation regardless of the triage priority
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  check-contributor:
-    runs-on: ubuntu-slim
+  triage:
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      issue_number: ${{ steps.issue.outputs.number }}
+      issue_author: ${{ steps.issue.outputs.author }}
+      issue_author_id: ${{ steps.issue.outputs.author_id }}
+      access_outcome: ${{ steps.access.outcome }}
+      skip: ${{ steps.access.outputs.skip }}
+      close_allowed: ${{ steps.access.outputs.close_allowed }}
+      judge_outcome: ${{ steps.judge.outcome }}
+      result: ${{ steps.judge.outputs.result }}
+    steps:
+      - name: Checkout the base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Nix
+        uses: ./.github/actions/setup-nix-cache
+
+      - name: Resolve issue context
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+        run: .github/scripts/contribution-gate.nu issue-context
+
+      - name: Check issue author
+        id: access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          AUTHOR: ${{ steps.issue.outputs.author }}
+        run: .github/scripts/contribution-gate.nu issue-access
+
+      - name: Prepare the Pullfrog request
+        id: request
+        if: steps.access.outcome == 'success' && (steps.access.outputs.skip != 'true' || inputs.force_implementation == true)
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ steps.issue.outputs.number }}
+          AUTHOR_STATUS: ${{ steps.access.outputs.author_status }}
+          CLOSE_ALLOWED: ${{ steps.access.outputs.close_allowed }}
+        run: .github/scripts/contribution-gate.nu issue-request
+
+      - name: Ask Pullfrog to judge the issue
+        id: judge
+        if: steps.access.outcome == 'success' && (steps.access.outputs.skip != 'true' || inputs.force_implementation == true)
+        continue-on-error: true
+        uses: pullfrog/pullfrog@4aeccc0c8870c753276f7abe6a646b3cec818780 # v0.1.193
+        with:
+          prompt: ${{ steps.request.outputs.prompt }}
+          timeout: 15m
+          push: disabled
+          shell: disabled
+          progress_comments: disabled
+          output_schema: ${{ steps.request.outputs.schema }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  apply:
+    needs: triage
+    if: >-
+      always() &&
+      needs.triage.result != 'cancelled' &&
+      needs.triage.outputs.access_outcome == 'success' &&
+      (needs.triage.outputs.skip != 'true' || inputs.force_implementation == true)
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     permissions:
       contents: read
       issues: write
+    outputs:
+      schema: ${{ steps.implementation_request.outputs.schema }}
+      implementation: ${{ steps.implementation_request.outputs.implementation || steps.verdict.outputs.implementation }}
+      prompt: ${{ steps.implementation_request.outputs.prompt }}
+      implementation_marker: ${{ steps.implementation_request.outputs.implementation_marker }}
+      implementation_branch: ${{ steps.implementation_request.outputs.implementation_branch }}
+      coauthor_trailer: ${{ steps.implementation_request.outputs.coauthor_trailer }}
+      coauthor_email: ${{ steps.implementation_request.outputs.coauthor_email }}
     steps:
-      - name: Check issue author
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - name: Checkout the base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          script: |
-            const APPROVED_FILE = '.github/APPROVED_CONTRIBUTORS';
-            const VALID_CAPABILITIES = new Set(['issue', 'pr']);
-            const issueAuthor = context.payload.issue.user.login;
-            const defaultBranch = context.payload.repository.default_branch;
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
 
-            if (issueAuthor.endsWith('[bot]') || issueAuthor === 'dependabot[bot]') {
-              console.log(`Skipping bot: ${issueAuthor}`);
-              return;
-            }
+      - name: Set up Nix
+        uses: ./.github/actions/setup-nix-cache
 
-            async function getPermission(username) {
-              try {
-                const { data: permissionLevel } = await github.rest.repos.getCollaboratorPermissionLevel({
-                  owner: context.repo.owner,
-                  repo: context.repo.repo,
-                  username,
-                });
-                return permissionLevel.permission;
-              } catch {
-                return null;
-              }
-            }
+      - name: Apply the issue verdict
+        id: verdict
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.triage.outputs.issue_number }}
+          CLOSE_ALLOWED: ${{ needs.triage.outputs.close_allowed }}
+          FORCE_IMPLEMENTATION: ${{ inputs.force_implementation == true }}
+          JUDGE_OUTCOME: ${{ needs.triage.outputs.judge_outcome }}
+          RESULT: ${{ needs.triage.outputs.result }}
+        run: .github/scripts/contribution-gate.nu issue-verdict
 
-            async function getTextFile(path) {
-              const { data: fileContent } = await github.rest.repos.getContent({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                path,
-                ref: defaultBranch,
-              });
+      - name: Prepare the implementation request
+        id: implementation_request
+        if: steps.verdict.outcome == 'success' && steps.verdict.outputs.implementation == 'create_pr'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.triage.outputs.issue_number }}
+          ISSUE_AUTHOR: ${{ needs.triage.outputs.issue_author }}
+          ISSUE_AUTHOR_ID: ${{ needs.triage.outputs.issue_author_id }}
+        run: .github/scripts/contribution-gate.nu issue-implementation-request
 
-              if (!('content' in fileContent) || typeof fileContent.content !== 'string') {
-                throw new Error(`Expected file content for ${path}`);
-              }
+  implement:
+    needs:
+      - triage
+      - apply
+    if: >-
+      needs.triage.result == 'success' &&
+      needs.apply.result == 'success' &&
+      needs.apply.outputs.implementation == 'create_pr'
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      base_sha: ${{ steps.base.outputs.base_sha }}
+      implementation: ${{ steps.artifact.outputs.implementation }}
+    steps:
+      - name: Checkout the base repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
 
-              return Buffer.from(fileContent.content, 'base64').toString('utf8');
-            }
+      - name: Set up Nix
+        uses: ./.github/actions/setup-nix-cache
 
-            function parseApprovedUsers(content) {
-              const users = new Map();
+      - name: Record the implementation base
+        id: base
+        run: |
+          base_sha=$(git rev-parse HEAD)
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
 
-              for (const rawLine of content.split('\n')) {
-                const line = rawLine.trim();
-                if (!line || line.startsWith('#')) continue;
+      - name: Guard the implementation request
+        id: implementation_guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ needs.triage.outputs.issue_number }}
+        run: .github/scripts/contribution-gate.nu issue-implementation-guard
 
-                const parts = line.split(/\s+/);
-                if (parts.length !== 2) {
-                  console.log(`Skipping malformed line: ${rawLine}`);
-                  continue;
-                }
+      - name: Keep the gate scripts out of Pullfrog's reach
+        if: steps.implementation_guard.outputs.skip != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/contribution-gate/trusted"
+          cp -R .github/scripts "$RUNNER_TEMP/contribution-gate/trusted/scripts"
+          cp flake.nix flake.lock "$RUNNER_TEMP/contribution-gate"
 
-                const [username, capability] = parts;
-                const normalizedCapability = capability.toLowerCase();
-                if (!VALID_CAPABILITIES.has(normalizedCapability)) {
-                  console.log(`Skipping line with invalid capability: ${rawLine}`);
-                  continue;
-                }
+      - name: Ask Pullfrog to implement the issue
+        id: pullfrog
+        if: steps.implementation_guard.outputs.skip != 'true'
+        uses: pullfrog/pullfrog@4aeccc0c8870c753276f7abe6a646b3cec818780 # v0.1.193
+        with:
+          prompt: ${{ needs.apply.outputs.prompt }}
+          timeout: 1h
+          push: disabled
+          shell: restricted
+          progress_comments: disabled
+          output_schema: ${{ needs.apply.outputs.schema }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULLFROG_CONTRIBUTION_GATE: 'true'
 
-                users.set(username.toLowerCase(), normalizedCapability);
-              }
+      - name: Prepare the implementation artifact
+        id: artifact
+        if: steps.pullfrog.outcome == 'success'
+        env:
+          RESULT: ${{ steps.pullfrog.outputs.result }}
+          BASE_SHA: ${{ steps.base.outputs.base_sha }}
+          IMPLEMENTATION_PATCH: ${{ runner.temp }}/implementation.patch
+          IMPLEMENTATION_METADATA: ${{ runner.temp }}/implementation.json
+        run: '"$RUNNER_TEMP/contribution-gate/trusted/scripts/contribution-gate.nu" implementation-artifact'
 
-              return users;
-            }
+      - name: Upload the implementation artifact
+        if: steps.artifact.outputs.implementation == 'prepared'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: issue-${{ needs.triage.outputs.issue_number }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/implementation.patch
+            ${{ runner.temp }}/implementation.json
+          if-no-files-found: error
+          retention-days: 1
 
-            const permission = await getPermission(issueAuthor);
-            if (['admin', 'maintain', 'write'].includes(permission)) {
-              console.log(`${issueAuthor} is a collaborator with ${permission} access`);
-              return;
-            }
+  publish:
+    needs:
+      - triage
+      - apply
+      - implement
+    if: >-
+      needs.triage.result == 'success' &&
+      needs.apply.result == 'success' &&
+      needs.implement.result == 'success' &&
+      needs.implement.outputs.implementation == 'prepared'
+    runs-on: blacksmith-32vcpu-ubuntu-2404
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: write
+      id-token: none
+    steps:
+      - name: Checkout the implementation base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.implement.outputs.base_sha }}
+          fetch-depth: 1
+          persist-credentials: false
 
-            const approvedContent = await getTextFile(APPROVED_FILE);
-            const approvedUsers = parseApprovedUsers(approvedContent);
-            const capability = approvedUsers.get(issueAuthor.toLowerCase());
+      - name: Set up Nix
+        uses: ./.github/actions/setup-nix-cache
 
-            if (capability === 'issue' || capability === 'pr') {
-              console.log(`${issueAuthor} is approved for ${capability}`);
-              return;
-            }
+      - name: Download the implementation artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: issue-${{ needs.triage.outputs.issue_number }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/implementation
 
-            const message = [
-              'This issue was auto-closed. Issues from new contributors are auto-closed by default.',
-              '',
-              `Maintainers review auto-closed issues and reopen worthwhile ones. Issues that do not meet the quality bar in [CONTRIBUTING.md](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/${defaultBranch}/CONTRIBUTING.md) may not be reopened or receive a reply.`,
-              '',
-              'Keep the issue short, concrete, and written in your own voice.',
-              '',
-              'If a maintainer replies `lgtmi`, your future issues will stay open. If a maintainer replies `lgtm`, your future issues and PRs will stay open.',
-              '',
-              `See [CONTRIBUTING.md](https://github.com/${context.repo.owner}/${context.repo.repo}/blob/${defaultBranch}/CONTRIBUTING.md).`,
-            ].join('\n');
+      - name: Publish the implementation pull request
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ISSUE_NUMBER: ${{ needs.triage.outputs.issue_number }}
+          IMPLEMENTATION_BASE_SHA: ${{ needs.implement.outputs.base_sha }}
+          IMPLEMENTATION_BRANCH: ${{ needs.apply.outputs.implementation_branch }}
+          IMPLEMENTATION_MARKER: ${{ needs.apply.outputs.implementation_marker }}
+          IMPLEMENTATION_METADATA: ${{ runner.temp }}/implementation/implementation.json
+          IMPLEMENTATION_PATCH: ${{ runner.temp }}/implementation/implementation.patch
+          COAUTHOR_TRAILER: ${{ needs.apply.outputs.coauthor_trailer }}
+        run: .github/scripts/contribution-gate.nu publish-implementation
 
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: message,
-            });
-
-            await github.rest.issues.update({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              state: 'closed',
-            });
+      - name: Verify issue author co-authorship
+        if: steps.publish.outputs.skip != 'true' && needs.apply.outputs.coauthor_email != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_AUTHOR_ID: ${{ needs.triage.outputs.issue_author_id }}
+          PR_NUMBER: ${{ steps.publish.outputs.pull_request_number }}
+          IMPLEMENTATION_BRANCH: ${{ needs.apply.outputs.implementation_branch }}
+          IMPLEMENTATION_MARKER: ${{ needs.apply.outputs.implementation_marker }}
+          COAUTHOR_TRAILER: ${{ needs.apply.outputs.coauthor_trailer }}
+          COAUTHOR_EMAIL: ${{ needs.apply.outputs.coauthor_email }}
+        run: .github/scripts/contribution-gate.nu verify-coauthor

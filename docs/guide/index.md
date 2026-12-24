@@ -2,9 +2,9 @@
 
 ![ccusage daily report showing token usage and costs by date](/screenshot.png)
 
-**ccusage** is a local CLI for understanding coding (agent) CLI token usage and estimated costs across Claude Code, Codex, OpenCode, Amp, Droid, Codebuff, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, GitHub Copilot CLI, Gemini CLI, and Grok Build CLI.
+**ccusage** is a local CLI for understanding coding (agent) CLI token usage and estimated costs across Claude Code, Codex, OpenCode, Amp, Droid, Codebuff, Cline, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, GitHub Copilot CLI, Gemini CLI, Antigravity, Grok Build CLI, ZCode, and DeepSeek Harness.
 
-The original **“cc”** came from **C**laude **C**ode usage and now also fits **C**odex **C**LI usage. As OpenCode, Amp, Droid, Codebuff, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, Gemini CLI, Grok Build CLI, and other coding (agent) CLIs became part of the same workflow, ccusage expanded into a general name for local coding CLI usage analysis.
+The original **“cc”** came from **C**laude **C**ode usage and now also fits **C**odex **C**LI usage. As OpenCode, Amp, Droid, Codebuff, Cline, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, Gemini CLI, Antigravity, Grok Build CLI, ZCode, DeepSeek Harness, and other coding (agent) CLIs became part of the same workflow, ccusage expanded into a general name for local coding CLI usage analysis.
 
 ## The Problem
 
@@ -19,7 +19,7 @@ Modern coding (agent) CLI usage is split across several local data formats. That
 
 ccusage reads the local usage files that coding CLIs already generate and provides:
 
-- **All Sources by Default** - Claude Code, Codex, OpenCode, Amp, Droid, Codebuff, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, GitHub Copilot CLI, Gemini CLI, and Grok Build CLI in one CLI
+- **All Sources by Default** - Claude Code, Codex, OpenCode, Amp, Droid, Codebuff, Cline, Hermes Agent, pi-agent, Goose, OpenClaw, Kilo, Kimi, Qwen, GitHub Copilot CLI, Gemini CLI, Antigravity, Grok Build CLI, ZCode, and DeepSeek Harness in one CLI
 - **Usage Views** - Daily, weekly, monthly, and session-based breakdowns
 - **Cost Analysis** - Estimated costs based on token usage and model pricing
 - **Focused Data Source Views** - Start with all detected sources, then narrow the same usage views to one source when needed
@@ -72,29 +72,35 @@ Each data source page covers the details that only apply to that source, includi
 
 ccusage reads from local coding CLI data directories:
 
-| Agent          | ID         | Default data location                             |
-| -------------- | ---------- | ------------------------------------------------- |
-| Claude Code    | `claude`   | `~/.config/claude/projects/`, `~/.claude/`        |
-| Codex          | `codex`    | `${CODEX_HOME:-~/.codex}`                         |
-| OpenCode       | `opencode` | `${OPENCODE_DATA_DIR:-~/.local/share/opencode}`   |
-| Amp            | `amp`      | `${AMP_DATA_DIR:-~/.local/share/amp}`             |
-| Droid          | `droid`    | `${DROID_SESSIONS_DIR:-~/.factory/sessions}`      |
-| Codebuff       | `codebuff` | `${CODEBUFF_DATA_DIR:-~/.config/manicode}`        |
-| Hermes Agent   | `hermes`   | `${HERMES_HOME:-~/.hermes}/state.db`              |
-| pi-agent       | `pi`       | `${PI_AGENT_DIR:-~/.pi/agent/sessions}`           |
-| Goose          | `goose`    | Standard Goose data roots or `GOOSE_PATH_ROOT`    |
-| OpenClaw       | `openclaw` | `${OPENCLAW_DIR:-~/.openclaw}`                    |
-| Kilo           | `kilo`     | `${KILO_DATA_DIR:-~/.local/share/kilo}`           |
-| Kimi           | `kimi`     | `${KIMI_DATA_DIR:-~/.kimi}` (also `~/.kimi-code`) |
-| Qwen           | `qwen`     | `${QWEN_DATA_DIR:-~/.qwen}`                       |
-| Copilot CLI    | `copilot`  | `~/.copilot/otel/*.jsonl`                         |
-| Gemini CLI     | `gemini`   | `${GEMINI_DATA_DIR:-~/.gemini/tmp}`               |
-| Grok Build CLI | `grok`     | `${GROK_HOME:-~/.grok}`                           |
+| Agent            | ID            | Default data location                                                                                     |
+| ---------------- | ------------- | --------------------------------------------------------------------------------------------------------- |
+| Claude Code      | `claude`      | `~/.config/claude/projects/`, `~/.claude/`                                                                |
+| Codex            | `codex`       | `${CODEX_HOME:-~/.codex}`                                                                                 |
+| OpenCode         | `opencode`    | `${OPENCODE_DATA_DIR-${XDG_DATA_HOME:-$HOME/.local/share}/opencode}`                                      |
+| Amp              | `amp`         | `${AMP_DATA_DIR:-~/.local/share/amp}`                                                                     |
+| Droid            | `droid`       | `${DROID_SESSIONS_DIR:-~/.factory/sessions}`                                                              |
+| Codebuff         | `codebuff`    | `${CODEBUFF_DATA_DIR:-~/.config/manicode}`                                                                |
+| Cline            | `cline`       | `${CLINE_DATA_DIR}` or `~/.cline` and supported editor `globalStorage` roots                              |
+| Hermes Agent     | `hermes`      | `${HERMES_HOME:-~/.hermes}/state.db`                                                                      |
+| pi-agent         | `pi`          | `${PI_AGENT_DIR:-~/.pi/agent/sessions}`                                                                   |
+| Goose            | `goose`       | Standard Goose data roots or `GOOSE_PATH_ROOT`                                                            |
+| OpenClaw         | `openclaw`    | `${OPENCLAW_DIR:-~/.openclaw}`                                                                            |
+| Kilo             | `kilo`        | `${KILO_DATA_DIR:-~/.local/share/kilo}`                                                                   |
+| Kimi             | `kimi`        | `${KIMI_DATA_DIR:-~/.kimi}` (also `~/.kimi-code`)                                                         |
+| Qwen             | `qwen`        | `${QWEN_DATA_DIR:-~/.qwen}`                                                                               |
+| Copilot CLI      | `copilot`     | `${COPILOT_HOME:-~/.copilot}/session-state/*/events.jsonl`, `${COPILOT_HOME:-~/.copilot}/otel/**/*.jsonl` |
+| Gemini CLI       | `gemini`      | `${GEMINI_DATA_DIR:-~/.gemini/tmp}`                                                                       |
+| Antigravity      | `antigravity` | `ANTIGRAVITY_DATA_DIR` or the [Antigravity, Orca, and T3 Code roots](/guide/antigravity/#data-source)     |
+| Grok Build CLI   | `grok`        | `${GROK_HOME:-~/.grok}`                                                                                   |
+| ZCode            | `zcode`       | `${ZCODE_HOME:-~/.zcode}`                                                                                 |
+| DeepSeek Harness | `dsh`         | `${DSH_HOME:-~/.dsh}`                                                                                     |
+
+For OpenCode, `${XDG_DATA_HOME:-$HOME/.local/share}/opencode` is the default-path fallback. When set, `OPENCODE_DATA_DIR` overrides that path; an explicitly empty value disables fallback discovery.
 
 The tool automatically detects available data and aggregates all supported coding CLIs by default.
 Source-specific environment variables that support multiple roots can contain comma-separated directories, which lets unified reports combine current profiles and archives.
 
-Some coding agents have been investigated but are not supported because their local files do not contain reliable token usage. See [Source Support Q&A](/guide/source-support-qa) for the current notes on Antigravity CLI, legacy Grok CLI SQLite data, and Devin CLI.
+Some coding agents have been investigated but are not supported because their local files do not contain reliable token usage. See [Source Support Q&A](/guide/source-support-qa) for the requirements and unsupported sources.
 
 ## Report Shape
 
@@ -116,6 +122,7 @@ ccusage opencode weekly
 ccusage amp session
 ccusage droid daily
 ccusage codebuff daily
+ccusage cline daily
 ccusage hermes daily
 ccusage pi monthly
 ccusage goose daily
@@ -125,7 +132,10 @@ ccusage kimi daily
 ccusage qwen daily
 ccusage copilot daily
 ccusage gemini daily
+ccusage antigravity daily
 ccusage grok daily
+ccusage zcode daily
+ccusage dsh daily
 ```
 
 Use `ccusage <source> <report>` only when you want to narrow a report to one source.
@@ -134,9 +144,9 @@ For Claude Code-specific setup and features, start from the [Claude Code data so
 
 ## Privacy & Security
 
-- **100% Local** - All analysis happens on your machine
-- **No Data Transmission** - Your usage data never leaves your computer
-- **Read-Only** - ccusage only reads files, never modifies them
+- **Local Analysis** - Your agent logs, prompts and costs are analyzed on your machine and are never sent
+- **Minimal Usage Statistics** - Official releases send an opt-out daily usage ping, after a first-run notice or, for statusline commands, without one. See [Telemetry](./telemetry.md) for the payload, public dashboard and opt-out controls
+- **Read-Only Logs** - ccusage never modifies your agent logs
 - **Open Source** - Full transparency in how your data is processed
 
 ## Limitations
@@ -146,7 +156,7 @@ For Claude Code-specific setup and features, start from the [Claude Code data so
 - **Local Files Only** - Only analyzes data from your current machine
 - **Language Model Tokens** - API calls for tools like Web Search are not included
 - **Estimate Accuracy** - Costs are estimates and may not reflect actual billing
-  :::
+:::
 
 ## Acknowledgments
 
